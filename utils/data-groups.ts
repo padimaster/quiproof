@@ -10,64 +10,154 @@
  */
 
 import NfcManager from 'react-native-nfc-manager';
-import { bytesToHex, hexToBytes } from './crypto';
+import { hexToBytes } from './crypto';
 import { SecureMessagingSession } from './secure-messaging';
 
 /**
- * Read a binary file from the chip using SELECT FILE and READ BINARY commands
- * 
- * @param session - Secure messaging session
- * @param fileId - File identifier (e.g., '011E' for EF.COM, '0101' for DG1)
- * @returns File contents
+ * Select Master File first - required by some eID cards
+ */
+async function selectMasterFile(): Promise<boolean> {
+  try {
+    const mfApdu = [0x00, 0xA4, 0x00, 0x0C, 0x02, 0x3F, 0x00];
+    const resp = await NfcManager.isoDepHandler.transceive(mfApdu);
+    const sw1 = resp[resp.length - 2];
+    const sw2 = resp[resp.length - 1];
+    
+    if (sw1 === 0x90 && sw2 === 0x00) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read binary file - tries multiple methods for Ecuador eID compatibility
  */
 export async function readBinaryFile(
   session: SecureMessagingSession,
   fileId: string
 ): Promise<Uint8Array> {
-  console.log(`\n📄 Reading file ${fileId}...`);
 
-  // Step 1: SELECT FILE
-  // P1=0x02: select EF by file identifier under current DF
-  // P2=0x0C: first or only occurrence, return FCI
-  const fileIdBytes = hexToBytes(fileId);
-  console.log(`Selecting file with ID: ${fileId} (${fileIdBytes.length} bytes)`);
-  
-  const selectFileCommand = session.buildSecureCommand(
-    0x00, // CLA
-    0xA4, // INS (SELECT FILE)
-    0x02, // P1 (select EF by file identifier)
-    0x0C, // P2 (first or only occurrence, return FCI)
-    fileIdBytes // File ID (2 bytes)
-  );
-
-  console.log('Sending SELECT FILE command...');
-  const selectResponse = await NfcManager.isoDepHandler.transceive(
-    Array.from(selectFileCommand)
-  );
-
-  const selectResult = session.parseSecureResponse(new Uint8Array(selectResponse));
-  console.log(`SELECT FILE response: SW=${selectResult.sw1.toString(16).padStart(2, '0')} ${selectResult.sw2.toString(16).padStart(2, '0')}`);
-
-  if (selectResult.sw1 !== 0x90 || selectResult.sw2 !== 0x00) {
-    throw new Error(`SELECT FILE failed: ${selectResult.sw1.toString(16).padStart(2, '0')} ${selectResult.sw2.toString(16).padStart(2, '0')}`);
+  // Method 0: Try PLAIN commands after BAC (some eID cards don't use secure messaging)
+  try {
+    const fileIdBytes = hexToBytes(fileId);
+    const p2Values = [0x0C, 0x04, 0x00];
+    for (const p2 of p2Values) {
+      const selectApdu = [0x00, 0xA4, 0x02, p2, 0x02, ...Array.from(fileIdBytes)];
+      const selectResp = await NfcManager.isoDepHandler.transceive(selectApdu);
+      const sw1 = selectResp[selectResp.length - 2];
+      const sw2 = selectResp[selectResp.length - 1];
+      
+      if (sw1 === 0x90 && sw2 === 0x00) {
+        return readBinaryFilePlain(fileId);
+      }
+    }
+  } catch {
+    // Silent fail
   }
 
-  // Step 2: READ BINARY in chunks
+  // Method 1: Try READ BINARY with short FID in secure messaging
+  const sfid = parseInt(fileId.slice(2), 16);
+  try {
+    const shortFidRead = session.buildSecureCommand(
+      0x00, 0xB0,
+      0x80 | sfid,
+      0x00,
+      undefined,
+      0x04
+    );
+    const resp = await NfcManager.isoDepHandler.transceive(Array.from(shortFidRead));
+    const result = session.parseSecureResponse(new Uint8Array(resp));
+    
+    if (result.sw1 === 0x90 && result.sw2 === 0x00) {
+      return readBinaryFileSecureShortFID(session, sfid);
+    }
+  } catch {
+    // Silent fail
+  }
+
+  // Method 2: Try hybrid - Plain SELECT, then Secure READ BINARY
+  try {
+    const fileIdBytes = hexToBytes(fileId);
+    const selectApdu = [0x00, 0xA4, 0x02, 0x0C, 0x02, ...Array.from(fileIdBytes)];
+    const selectResp = await NfcManager.isoDepHandler.transceive(selectApdu);
+    const sw1 = selectResp[selectResp.length - 2];
+    const sw2 = selectResp[selectResp.length - 1];
+    
+    if (sw1 === 0x90 && sw2 === 0x00) {
+      return readBinaryFileSecureDirect(session);
+    }
+  } catch {
+    // Silent fail
+  }
+
+  // Method 3: Try SELECT FILE with secure messaging
+  return readBinaryFileSecure(session, fileId);
+}
+
+/**
+ * Read file using plain (unencrypted) commands
+ */
+async function readBinaryFilePlain(fileId: string): Promise<Uint8Array> {
+  // SELECT FILE
+  const fileIdBytes = hexToBytes(fileId);
+  const selectApdu = [0x00, 0xA4, 0x02, 0x0C, 0x02, ...Array.from(fileIdBytes)];
+  await NfcManager.isoDepHandler.transceive(selectApdu);
+  
+  // READ BINARY in chunks
+  const fileData: number[] = [];
   let offset = 0;
-  const maxChunkSize = 224; // Safe chunk size for NFC
+  const maxChunkSize = 224;
+  
+  while (true) {
+    const readApdu = [
+      0x00, 0xB0,
+      (offset >> 8) & 0xFF, offset & 0xFF,
+      maxChunkSize
+    ];
+    
+    const response = await NfcManager.isoDepHandler.transceive(readApdu);
+    const sw1 = response[response.length - 2];
+    const sw2 = response[response.length - 1];
+    
+    if (sw1 === 0x90 && sw2 === 0x00) {
+      const chunk = response.slice(0, -2);
+      fileData.push(...chunk);
+      
+      if (chunk.length < maxChunkSize) break;
+      offset += chunk.length;
+    } else if (sw1 === 0x6B && sw2 === 0x00) {
+      break; // End of file
+    } else {
+      throw new Error(`READ BINARY failed: ${sw1.toString(16)} ${sw2.toString(16)}`);
+    }
+  }
+  
+  return new Uint8Array(fileData);
+}
+
+/**
+ * Read file using secure messaging - READ BINARY with short FID
+ */
+async function readBinaryFileSecureShortFID(
+  session: SecureMessagingSession,
+  sfid: number
+): Promise<Uint8Array> {
+  let offset = 0;
+  const maxChunkSize = 224;
   const fileData: number[] = [];
 
   while (true) {
     const readCommand = session.buildSecureCommand(
-      0x00, // CLA
-      0xB0, // INS (READ BINARY)
-      (offset >> 8) & 0xFF, // P1 (offset high byte)
-      offset & 0xFF, // P2 (offset low byte)
-      undefined, // No command data
-      maxChunkSize // Le (expected response length)
+      0x00, 0xB0,
+      0x80 | sfid, // P1 = 0x80 | short FID
+      offset & 0xFF, // P2 = offset (low byte only for short FID)
+      undefined,
+      maxChunkSize
     );
 
-    console.log(`Reading ${maxChunkSize} bytes from offset ${offset}...`);
     const readResponse = await NfcManager.isoDepHandler.transceive(
       Array.from(readCommand)
     );
@@ -75,174 +165,230 @@ export async function readBinaryFile(
     const readResult = session.parseSecureResponse(new Uint8Array(readResponse));
 
     if (readResult.sw1 === 0x90 && readResult.sw2 === 0x00) {
-      // Success
       if (readResult.data && readResult.data.length > 0) {
         fileData.push(...Array.from(readResult.data));
         offset += readResult.data.length;
-
-        // If we got less than requested, we've reached EOF
-        if (readResult.data.length < maxChunkSize) {
-          break;
-        }
+        
+        if (readResult.data.length < maxChunkSize) break;
       } else {
         break;
       }
     } else if (readResult.sw1 === 0x6B && readResult.sw2 === 0x00) {
-      // Wrong parameters (offset beyond EOF)
-      break;
-    } else if (readResult.sw1 === 0x62 && readResult.sw2 === 0x82) {
-      // End of file reached with warning
-      if (readResult.data && readResult.data.length > 0) {
-        fileData.push(...Array.from(readResult.data));
-      }
       break;
     } else {
       throw new Error(`READ BINARY failed: ${readResult.sw1.toString(16).padStart(2, '0')} ${readResult.sw2.toString(16).padStart(2, '0')}`);
     }
   }
 
-  console.log(`✅ Read ${fileData.length} bytes from file ${fileId}`);
   return new Uint8Array(fileData);
 }
 
 /**
- * Parse EF.COM to find available data groups
+ * Read file using secure messaging - direct READ BINARY (no SELECT)
  */
-export function parseEFCOM(data: Uint8Array): number[] {
-  console.log('\n📋 Parsing EF.COM...');
-  console.log('Data:', bytesToHex(data));
-
-  const dataGroups: number[] = [];
-
-  // EF.COM structure (simplified):
-  // Tag 60 (Application Template)
-  //   Tag 5F01 (LDS version)
-  //   Tag 5F36 (Unicode version)
-  //   Tag 5C (Tag list) - contains DG tags
-  
+async function readBinaryFileSecureDirect(
+  session: SecureMessagingSession
+): Promise<Uint8Array> {
   let offset = 0;
-  while (offset < data.length) {
-    const tag = data[offset++];
-    
-    if (tag === 0x5C) {
-      // Tag list - contains DG numbers
-      const length = data[offset++];
-      for (let i = 0; i < length; i++) {
-        const dgTag = data[offset++];
-        if (dgTag >= 0x61 && dgTag <= 0x7F) {
-          // DG tags are 61 (DG1) to 6F (DG15), 70 (DG16)
-          const dgNumber = dgTag - 0x60;
-          dataGroups.push(dgNumber);
-        }
+  const maxChunkSize = 224;
+  const fileData: number[] = [];
+
+  while (true) {
+    const readCommand = session.buildSecureCommand(
+      0x00, 0xB0,
+      (offset >> 8) & 0xFF,
+      offset & 0xFF,
+      undefined,
+      maxChunkSize
+    );
+
+    const readResponse = await NfcManager.isoDepHandler.transceive(
+      Array.from(readCommand)
+    );
+
+    const readResult = session.parseSecureResponse(new Uint8Array(readResponse));
+
+    if (readResult.sw1 === 0x90 && readResult.sw2 === 0x00) {
+      if (readResult.data && readResult.data.length > 0) {
+        fileData.push(...Array.from(readResult.data));
+        offset += readResult.data.length;
+        
+        if (readResult.data.length < maxChunkSize) break;
+      } else {
+        break;
       }
+    } else if (readResult.sw1 === 0x6B && readResult.sw2 === 0x00) {
       break;
     } else {
-      // Skip this tag
-      const length = data[offset++];
-      offset += length;
+      throw new Error(`READ BINARY failed: ${readResult.sw1.toString(16).padStart(2, '0')} ${readResult.sw2.toString(16).padStart(2, '0')}`);
     }
   }
 
-  console.log('Available data groups:', dataGroups);
-  return dataGroups;
+  return new Uint8Array(fileData);
 }
 
 /**
- * Parse DG2 (facial biometric)
- * Returns JPEG2000 image data
+ * Read file using secure messaging
  */
-export function parseDG2(data: Uint8Array): Uint8Array | null {
-  console.log('\n👤 Parsing DG2 (facial biometric)...');
-  console.log('Data length:', data.length);
+async function readBinaryFileSecure(
+  session: SecureMessagingSession,
+  fileId: string
+): Promise<Uint8Array> {
+  const fileIdBytes = hexToBytes(fileId);
+  const selectFileCommand = session.buildSecureCommand(
+    0x00, 0xA4, 0x02, 0x00,
+    fileIdBytes
+  );
 
-  // DG2 structure (simplified):
-  // Tag 75 (Biometric Information Template Group Template)
-  //   Tag 7F61 (Biometric Information Template)
-  //     Tag 02 (Number of instances)
-  //     Tag 7F60 (Biometric Information)
-  //       Tag A1 (Biometric Header Template)
-  //       Tag 5F2E (Biometric Data Block)
-  //         JPEG2000 image data
+  const selectResponse = await NfcManager.isoDepHandler.transceive(
+    Array.from(selectFileCommand)
+  );
 
-  try {
-    let offset = 0;
-
-    // Find tag 5F2E (Biometric Data Block)
-    while (offset < data.length - 2) {
-      if (data[offset] === 0x5F && data[offset + 1] === 0x2E) {
-        offset += 2;
-        // Read length
-        let length = data[offset++];
-        if (length > 127) {
-          const numBytes = length & 0x7F;
-          length = 0;
-          for (let i = 0; i < numBytes; i++) {
-            length = (length << 8) | data[offset++];
-          }
-        }
-        
-        // Extract image data
-        const imageData = data.slice(offset, offset + length);
-        console.log(`✅ Found JPEG2000 image: ${imageData.length} bytes`);
-        console.log('First 20 bytes:', bytesToHex(imageData.slice(0, 20)));
-        
-        return imageData;
-      }
-      offset++;
-    }
-
-    console.warn('⚠️ Could not find biometric data in DG2');
-    return null;
-  } catch (error) {
-    console.error('Error parsing DG2:', error);
-    return null;
+  const selectResult = session.parseSecureResponse(new Uint8Array(selectResponse));
+  
+  if (selectResult.sw1 !== 0x90 || selectResult.sw2 !== 0x00) {
+    throw new Error(`SELECT FILE failed: ${selectResult.sw1.toString(16).padStart(2, '0')} ${selectResult.sw2.toString(16).padStart(2, '0')}`);
   }
+
+  // READ BINARY in chunks with secure messaging
+  let offset = 0;
+  const maxChunkSize = 224;
+  const fileData: number[] = [];
+
+  while (true) {
+    const readCommand = session.buildSecureCommand(
+      0x00, 0xB0,
+      (offset >> 8) & 0xFF,
+      offset & 0xFF,
+      undefined,
+      maxChunkSize
+    );
+
+    const readResponse = await NfcManager.isoDepHandler.transceive(
+      Array.from(readCommand)
+    );
+
+    const readResult = session.parseSecureResponse(new Uint8Array(readResponse));
+
+    if (readResult.sw1 === 0x90 && readResult.sw2 === 0x00) {
+      if (readResult.data && readResult.data.length > 0) {
+        fileData.push(...Array.from(readResult.data));
+        offset += readResult.data.length;
+        
+        if (readResult.data.length < maxChunkSize) break;
+      } else {
+        break;
+      }
+    } else if (readResult.sw1 === 0x6B && readResult.sw2 === 0x00) {
+      break;
+    } else {
+      throw new Error(`READ BINARY failed: ${readResult.sw1.toString(16).padStart(2, '0')} ${readResult.sw2.toString(16).padStart(2, '0')}`);
+    }
+  }
+
+  return new Uint8Array(fileData);
+}
+
+/**
+ * Parse EF.COM to determine available data groups
+ */
+export function parseEFCOM(data: Uint8Array): number[] {
+  // EF.COM structure: TLV encoded
+  // Tag 0x60 or 0x7F60: LDS file
+  // Contains tag 0x5C: list of data group tags
+  
+  const dataGroups: number[] = [];
+  let offset = 0;
+  
+  while (offset < data.length) {
+    const tag = data[offset++];
+    
+    if (offset >= data.length) break;
+    
+    let length = data[offset++];
+    if (length & 0x80) {
+      const numLengthBytes = length & 0x7F;
+      length = 0;
+      for (let i = 0; i < numLengthBytes; i++) {
+        length = (length << 8) | data[offset++];
+      }
+    }
+    
+    if (tag === 0x5C) {
+      for (let i = 0; i < length; i++) {
+        const dgTag = data[offset + i];
+        if (dgTag >= 0x61 && dgTag <= 0x6F) {
+          dataGroups.push(dgTag - 0x60);
+        } else if (dgTag >= 0x75 && dgTag <= 0x7F) {
+          dataGroups.push(dgTag - 0x60);
+        }
+      }
+      break;
+    }
+    
+    offset += length;
+  }
+  
+  return dataGroups;
 }
 
 /**
  * Parse DG1 (MRZ data)
  */
 export function parseDG1(data: Uint8Array): string | null {
-  console.log('\n📝 Parsing DG1 (MRZ)...');
+  // DG1 structure: Tag 0x61, contains tag 0x5F1F with MRZ data
+  let offset = 0;
   
-  try {
-    // DG1 structure: Tag 61, Length, Tag 5F1F, Length, MRZ data
-    let offset = 0;
-    
-    // Skip outer tag 61
-    if (data[offset] === 0x61) {
-      offset++;
-      // Skip length
-      let length = data[offset++];
-      if (length > 127) {
-        const numBytes = length & 0x7F;
-        offset += numBytes;
-      }
-    }
-    
-    // Find tag 5F1F
+  while (offset < data.length) {
     if (data[offset] === 0x5F && data[offset + 1] === 0x1F) {
       offset += 2;
       let length = data[offset++];
-      if (length > 127) {
-        const numBytes = length & 0x7F;
+      
+      if (length & 0x80) {
+        const numLengthBytes = length & 0x7F;
         length = 0;
-        for (let i = 0; i < numBytes; i++) {
+        for (let i = 0; i < numLengthBytes; i++) {
           length = (length << 8) | data[offset++];
         }
       }
       
-      // Extract MRZ data (ASCII)
-      const mrzData = data.slice(offset, offset + length);
-      const mrzString = new TextDecoder('ascii').decode(mrzData);
-      console.log('MRZ:', mrzString);
-      return mrzString;
+      const mrzBytes = data.slice(offset, offset + length);
+      return new TextDecoder().decode(mrzBytes);
     }
-    
-    return null;
-  } catch (error) {
-    console.error('Error parsing DG1:', error);
-    return null;
+    offset++;
   }
+  
+  return null;
 }
 
+/**
+ * Parse DG2 (facial biometric image)
+ */
+export function parseDG2(data: Uint8Array): Uint8Array | null {
+  // DG2 structure: Tag 0x75, contains biometric template
+  // Contains tag 0x5F2E or 0x7F2E with image data
+  let offset = 0;
+  
+  while (offset < data.length - 1) {
+    if ((data[offset] === 0x5F && data[offset + 1] === 0x2E) ||
+        (data[offset] === 0x7F && data[offset + 1] === 0x2E)) {
+      offset += 2;
+      let length = data[offset++];
+      
+      if (length & 0x80) {
+        const numLengthBytes = length & 0x7F;
+        length = 0;
+        for (let i = 0; i < numLengthBytes; i++) {
+          length = (length << 8) | data[offset++];
+        }
+      }
+      
+      // Skip biometric header, look for image data
+      // Typically starts with JPEG2000 magic bytes or similar
+      return data.slice(offset, offset + length);
+    }
+    offset++;
+  }
+  
+  return null;
+}

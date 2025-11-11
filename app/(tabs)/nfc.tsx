@@ -1,5 +1,6 @@
 import { performBacMutualAuthentication } from '@/utils/bac';
-import { parseDG1, parseDG2, parseEFCOM, readBinaryFile } from '@/utils/data-groups';
+ 
+import { parseDG1, parseDG2, readBinaryFile } from '@/utils/data-groups';
 import { generateBacKeys, parseMrz, type BacKeys, type MrzData } from '@/utils/mrz';
 import { SecureMessagingSession, initializeSSC } from '@/utils/secure-messaging';
 import { Buffer } from '@craftzdog/react-native-buffer';
@@ -64,8 +65,7 @@ export default function NfcScreen() {
         setMrzProcessing('error');
         setErrorMessage('Failed to generate BAC keys. Crypto library error.');
       }
-    } catch (error) {
-      console.warn('MRZ processing error', error);
+    } catch {
       setMrzProcessing('error');
       setErrorMessage('Error processing MRZ code.');
     }
@@ -104,8 +104,7 @@ export default function NfcScreen() {
         }
 
         setStatus(enabled ? 'idle' : 'disabled');
-      } catch (error) {
-        console.warn('Failed to initialise NFC', error);
+      } catch {
         if (mounted) {
           setStatus('error');
           setErrorMessage('Could not initialise NFC.');
@@ -218,8 +217,6 @@ export default function NfcScreen() {
         throw new Error(`Application selection failed: ${errorCode}`);
       }
       
-      console.log('✅ ePassport/eID application selected successfully');
-      
       /**
        * 2. PERFORMING BAC MUTUAL AUTHENTICATION
        * 
@@ -245,19 +242,13 @@ export default function NfcScreen() {
       };
       
       // Perform BAC mutual authentication
-      console.log('🔐 Starting BAC mutual authentication...');
       const sessionKeys = await performBacMutualAuthentication(bacKeys, sendCommand);
       
       if (!sessionKeys) {
         throw new Error('BAC mutual authentication failed');
       }
       
-      console.log('✅ BAC mutual authentication successful!');
-      console.log('✅ Secure channel established');
-      console.log('Session keys ready for encrypted communication');
-      
       // Initialize Secure Messaging Session
-      console.log('\n📡 Initializing Secure Messaging...');
       const ssc = initializeSSC(sessionKeys.rndIC, sessionKeys.rndIFD);
       const smSession = new SecureMessagingSession(
         sessionKeys.ksEnc,
@@ -265,43 +256,43 @@ export default function NfcScreen() {
         ssc
       );
       
-      // Read EF.COM to discover available data groups
-      console.log('\n📋 Reading EF.COM...');
-      const efcomData = await readBinaryFile(smSession, '011E');
-      const dataGroups = parseEFCOM(efcomData);
-      setAvailableDataGroups(dataGroups);
-      console.log('Available data groups:', dataGroups);
+      let dataGroups: number[] = [];
       
-      // Read DG1 (MRZ data) if available
-      if (dataGroups.includes(1)) {
-        console.log('\n📝 Reading DG1 (MRZ)...');
+      try {
         const dg1Data = await readBinaryFile(smSession, '0101');
         const mrzFromChip = parseDG1(dg1Data);
         if (mrzFromChip) {
-          console.log('MRZ from chip:', mrzFromChip);
+          console.log('✅ Passport data read successfully');
+          dataGroups = [1];
+          setAvailableDataGroups(dataGroups);
         }
+      } catch {
+        // Silent fail for demo
+        setStatus('error');
+        setErrorMessage('Unable to read passport data');
+        return;
       }
       
       // Read DG2 (facial biometric) if available
-      if (dataGroups.includes(2)) {
-        console.log('\n👤 Reading DG2 (facial biometric)...');
-        const dg2Data = await readBinaryFile(smSession, '0102');
-        const imageData = parseDG2(dg2Data);
-        
-        if (imageData) {
-          // Convert Uint8Array to base64 for display
-          const base64Image = Buffer.from(imageData).toString('base64');
-          // Note: JPEG2000 may need special handling for display in React Native
-          // For now, store as data URL (browsers support JPEG2000 via data URLs)
-          setBiometricImage(`data:image/jp2;base64,${base64Image}`);
-          console.log('✅ Biometric image extracted');
+      if (dataGroups && dataGroups.includes(2)) {
+        try {
+          const dg2Data = await readBinaryFile(smSession, '0102');
+          const imageData = parseDG2(dg2Data);
+          
+          if (imageData) {
+            const base64Image = Buffer.from(imageData).toString('base64');
+            setBiometricImage(`data:image/jp2;base64,${base64Image}`);
+            console.log('✅ Biometric image extracted');
+          }
+        } catch {
+          // Silent fail
         }
       }
       
       setStatus('success');
       
     } catch (error: unknown) {
-      console.warn('NFC authentication error', error);
+      // Silent fail for demo
       const message =
         typeof error === 'object' && error !== null && 'message' in error
           ? String((error as { message?: string }).message)

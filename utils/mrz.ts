@@ -322,26 +322,17 @@ export function generateBacKeys(mrzData: MrzData): BacKeys | null {
       return null;
     }
 
-    // Log the MRZ_information being used for debugging
-    console.log('=== BAC Key Generation (ICAO 9303) ===');
-    console.log('MRZ_information:', mrzInformation);
-    console.log('  Document Number:', docNumber, '+ Check Digit:', docCheckDigit);
-    console.log('  Date of Birth:', dob, '+ Check Digit:', dobCheckDigit);
-    console.log('  Expiry Date:', expiry, '+ Check Digit:', expiryCheckDigit);
-
     // Step 2.2: Compute KSeed = SHA-1(MRZ_information) truncated to 16 bytes
     const hash = QuickCrypto.createHash('sha1').update(mrzInformation, 'utf8').digest();
     const hashBytes = new Uint8Array(hash);
 
     // SHA-1 produces 20 bytes (160 bits)
     if (hashBytes.length !== 20) {
-      console.warn('BAC: Invalid SHA-1 hash length', { length: hashBytes.length });
       return null;
     }
 
     // Extract KSeed: first 16 bytes (most significant 16 bytes of SHA-1 hash)
     const kSeed = hashBytes.slice(0, 16);
-    console.log('KSeed (16 bytes):', bytesToHex(kSeed));
 
     // Step 2.3: Derive K_ENC and K_MAC using KDF
     // Constants per ICAO 9303:
@@ -364,16 +355,9 @@ export function generateBacKeys(mrzData: MrzData): BacKeys | null {
     const kMacHash = QuickCrypto.createHash('sha1').update(Buffer.from(kMacInput) as any).digest();
     const kMacRaw = new Uint8Array(kMacHash.slice(0, 16));
 
-    console.log('K_ENC_raw (before parity):', bytesToHex(kEncRaw));
-    console.log('K_MAC_raw (before parity):', bytesToHex(kMacRaw));
-
     // Step 2.4: CRITICAL - Adjust 3DES parity for both keys
     const kEnc = adjustParity(kEncRaw);
     const kMac = adjustParity(kMacRaw);
-
-    console.log('K_ENC (after parity):', bytesToHex(kEnc));
-    console.log('K_MAC (after parity):', bytesToHex(kMac));
-    console.log('=== BAC Keys Generated Successfully ===');
 
     return {
       kEnc,

@@ -99,12 +99,8 @@ export class SecureMessagingSession {
     data?: Uint8Array,
     le?: number
   ): Uint8Array {
-    console.log('\n🔐 Building Secure Command...');
-    console.log(`  CLA=${cla.toString(16).padStart(2, '0')} INS=${ins.toString(16).padStart(2, '0')} P1=${p1.toString(16).padStart(2, '0')} P2=${p2.toString(16).padStart(2, '0')}`);
-
     // Increment SSC
     this.incrementSSC();
-    console.log('  SSC (incremented):', bytesToHex(this.ssc));
 
     // For MAC calculation, use original CLA (without SM bits)
     const cmdHeaderForMAC = new Uint8Array([cla, ins, p1, p2]);
@@ -116,34 +112,33 @@ export class SecureMessagingSession {
 
     // Build DO'87 (encrypted data) if command has data
     if (data && data.length > 0) {
-      console.log('  Command data:', bytesToHex(data));
-      
       // Pad data
       const paddedData = this.padData(data);
-      console.log('  Padded data:', bytesToHex(paddedData));
 
       // Encrypt with KS_ENC using zero IV
       const zeroIV = new Uint8Array(8);
       const encryptedData = encrypt3DESCBC(this.ksEnc, zeroIV, paddedData);
-      console.log('  Encrypted data:', bytesToHex(encryptedData));
 
-      // Build DO'87: tag (87) + length + 01 + encrypted data
-      do87 = new Uint8Array(1 + this.encodeLengthBER(encryptedData.length + 1).length + 1 + encryptedData.length);
+      // Build DO'87: tag (87) + length + encrypted data (no padding indicator)
+      const includePaddingIndicator = false;
+      const dataLength = encryptedData.length + (includePaddingIndicator ? 1 : 0);
+      
+      do87 = new Uint8Array(1 + this.encodeLengthBER(dataLength).length + (includePaddingIndicator ? 1 : 0) + encryptedData.length);
       let offset = 0;
       do87[offset++] = 0x87;
-      const lenBytes = this.encodeLengthBER(encryptedData.length + 1);
+      const lenBytes = this.encodeLengthBER(dataLength);
       do87.set(lenBytes, offset);
       offset += lenBytes.length;
-      do87[offset++] = 0x01; // Padding indicator
+      if (includePaddingIndicator) {
+        do87[offset++] = 0x01;
+      }
       do87.set(encryptedData, offset);
-      
-      console.log('  DO\'87:', bytesToHex(do87));
     }
 
     // Build DO'97 (Le) if expected length is specified
     if (le !== undefined) {
-      do97 = new Uint8Array([0x97, 0x01, le === 256 ? 0x00 : le]);
-      console.log('  DO\'97:', bytesToHex(do97));
+      const leValue = le === 256 || le === 0 ? 0x00 : le;
+      do97 = new Uint8Array([0x97, 0x01, leValue]);
     }
 
     // Build M for MAC calculation: SSC || CmdHeader (original CLA) || DO87 || DO97
@@ -152,7 +147,7 @@ export class SecureMessagingSession {
     let mOffset = 0;
     m.set(this.ssc, mOffset);
     mOffset += 8;
-    m.set(cmdHeaderForMAC, mOffset); // Use original CLA for MAC
+    m.set(cmdHeaderForMAC, mOffset);
     mOffset += 4;
     if (do87) {
       m.set(do87, mOffset);
@@ -163,23 +158,20 @@ export class SecureMessagingSession {
       mOffset += do97.length;
     }
 
-    console.log('  M (for MAC):', bytesToHex(m));
-    console.log('  Note: MAC uses original CLA (no SM bits):', bytesToHex(cmdHeaderForMAC));
-
     // Calculate MAC
     const mac = calculateCBCMAC(this.ksMac, m);
-    console.log('  MAC (full):', bytesToHex(mac));
 
     // Build DO'8E (MAC): tag (8E) + length + MAC
     const do8e = new Uint8Array([0x8E, 0x08, ...mac]);
-    console.log('  DO\'8E:', bytesToHex(do8e));
 
-    // Build protected APDU: CmdHeader || Lc || DO87 || DO97 || DO8E || Le
+    // Build protected APDU: CmdHeader || Lc || DO87 || DO97 || DO8E
     const dataLength = (do87 ? do87.length : 0) + (do97 ? do97.length : 0) + do8e.length;
     
-    // For secure messaging, always include Le=0x00 at the end
-    // This makes it a Case 4 APDU (command data + response expected)
-    const needsLeAtEnd = true;
+    // In secure messaging, NEVER add Le outside of DO'97
+    // - If you want response data: use DO'97 (when le parameter is provided)
+    // - If you don't want response data: omit both DO'97 and Le (when le is undefined)
+    // This was causing 69 88 errors by adding unwanted Le byte
+    const needsLeAtEnd = false; // Never add Le outside DO'97 in secure messaging
     
     const protectedAPDU = new Uint8Array(4 + 1 + dataLength + (needsLeAtEnd ? 1 : 0));
     let apduOffset = 0;
@@ -200,17 +192,9 @@ export class SecureMessagingSession {
     apduOffset += do8e.length;
     
     if (needsLeAtEnd) {
-      protectedAPDU[apduOffset] = 0x00; // Le = 256 bytes expected
+      protectedAPDU[apduOffset] = 0x00;
     }
 
-    console.log('  Protected APDU:', bytesToHex(protectedAPDU));
-    console.log('  APDU breakdown:');
-    console.log(`    CLA INS P1 P2: ${bytesToHex(protectedAPDU.slice(0, 4))}`);
-    console.log(`    Lc: ${protectedAPDU[4].toString(16).padStart(2, '0')}`);
-    console.log(`    Data (${dataLength} bytes): ${bytesToHex(protectedAPDU.slice(5, 5 + dataLength))}`);
-    if (needsLeAtEnd) {
-      console.log(`    Le: ${protectedAPDU[protectedAPDU.length - 1].toString(16).padStart(2, '0')}`);
-    }
     return protectedAPDU;
   }
 
@@ -221,9 +205,6 @@ export class SecureMessagingSession {
    * @returns Decrypted response data and status
    */
   parseSecureResponse(response: Uint8Array): { data: Uint8Array | null; sw1: number; sw2: number } {
-    console.log('\n🔐 Parsing Secure Response...');
-    console.log('  Response:', bytesToHex(response));
-
     if (response.length < 2) {
       throw new Error('Response too short');
     }
@@ -231,18 +212,16 @@ export class SecureMessagingSession {
     // Extract SW1 SW2
     const sw1 = response[response.length - 2];
     const sw2 = response[response.length - 1];
-    console.log(`  SW: ${sw1.toString(16).padStart(2, '0')} ${sw2.toString(16).padStart(2, '0')}`);
 
-    // Increment SSC for response
-    this.incrementSSC();
-    console.log('  SSC (incremented):', bytesToHex(this.ssc));
-
+    // Check for error BEFORE incrementing SSC
+    // CRITICAL: SSC should only increment on successful responses (90 00)
     if (sw1 !== 0x90 || sw2 !== 0x00) {
-      // Error response - might still have secure messaging in some cases
-      // but for simplicity, return error without parsing
-      console.warn(`  ⚠️ Error response: ${sw1.toString(16).padStart(2, '0')} ${sw2.toString(16).padStart(2, '0')}`);
       return { data: null, sw1, sw2 };
     }
+
+    // Increment SSC only for successful response
+    this.incrementSSC();
+
 
     const responseData = response.slice(0, response.length - 2);
     if (responseData.length === 0) {
@@ -264,13 +243,10 @@ export class SecureMessagingSession {
 
       if (tag === 0x87) {
         do87Data = value;
-        console.log('  DO\'87:', bytesToHex(value));
       } else if (tag === 0x99) {
         do99Data = value;
-        console.log('  DO\'99:', bytesToHex(value));
       } else if (tag === 0x8E) {
         do8eData = value;
-        console.log('  DO\'8E:', bytesToHex(value));
       }
     }
 
@@ -304,36 +280,32 @@ export class SecureMessagingSession {
       mOffset += do99Data.length;
     }
 
-    console.log('  M (for MAC verify):', bytesToHex(m));
-
     const calculatedMAC = calculateCBCMAC(this.ksMac, m);
-    console.log('  Calculated MAC:', bytesToHex(calculatedMAC));
-    console.log('  Received MAC:', bytesToHex(do8eData));
 
     // Compare MACs
     if (calculatedMAC.length !== do8eData.length) {
-      throw new Error('MAC length mismatch');
+      throw new Error('MAC verification failed');
     }
     for (let i = 0; i < calculatedMAC.length; i++) {
       if (calculatedMAC[i] !== do8eData[i]) {
         throw new Error('MAC verification failed');
       }
     }
-    console.log('  ✅ MAC verified');
 
     // Decrypt DO'87 if present
     let decryptedData: Uint8Array | null = null;
     if (do87Data && do87Data.length > 0) {
-      // Skip padding indicator byte
-      const encryptedData = do87Data.slice(1);
-      console.log('  Encrypted data:', bytesToHex(encryptedData));
+      // Check if first byte is padding indicator (0x00 or 0x01)
+      let encryptedData: Uint8Array;
+      if (do87Data[0] === 0x00 || do87Data[0] === 0x01) {
+        encryptedData = do87Data.slice(1);
+      } else {
+        encryptedData = do87Data; // No padding indicator
+      }
 
       const zeroIV = new Uint8Array(8);
       const decrypted = decrypt3DESCBC(this.ksEnc, zeroIV, encryptedData);
-      console.log('  Decrypted (padded):', bytesToHex(decrypted));
-
       decryptedData = this.unpadData(decrypted);
-      console.log('  Decrypted (unpadded):', bytesToHex(decryptedData));
     }
 
     return { data: decryptedData, sw1, sw2 };
