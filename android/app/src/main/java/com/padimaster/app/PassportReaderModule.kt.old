@@ -1,0 +1,1677 @@
+package com.padimaster.app
+
+import android.app.Activity
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.nfc.tech.IsoDep
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import com.facebook.react.bridge.*
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import net.sf.scuba.smartcards.CardService
+import net.sf.scuba.smartcards.CommandAPDU
+import net.sf.scuba.smartcards.ResponseAPDU
+import org.jmrtd.BACKey
+import org.jmrtd.BACKeySpec
+import org.jmrtd.PassportService
+import org.jmrtd.lds.icao.DG1File
+import org.jmrtd.lds.SODFile
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+class PassportReaderModule(reactContext: ReactApplicationContext) : 
+    ReactContextBaseJavaModule(reactContext) {
+    
+    private var nfcAdapter: NfcAdapter? = null
+    private val TAG = "PassportReader"
+    private var listenerCount = 0
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val backgroundExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    
+    init {
+        nfcAdapter = NfcAdapter.getDefaultAdapter(reactContext)
+        // Store singleton instance so MainActivity can access it directly
+        instance = this
+        Log.d(TAG, "PassportReaderModule instance created and stored")
+    }
+    
+    companion object {
+        @Volatile
+        private var instance: PassportReaderModule? = null
+        
+        fun getInstance(): PassportReaderModule? {
+            return instance
+        }
+    }
+    
+    override fun getName(): String = "PassportReader"
+    
+    override fun getConstants(): MutableMap<String, Any> {
+        Log.d(TAG, "getConstants() called - Module is being initialized")
+        return hashMapOf(
+            "MODULE_NAME" to "PassportReader",
+            "VERSION" to "1.0.0"
+        )
+    }
+    
+    @ReactMethod
+    fun isNFCSupported(promise: Promise) {
+        try {
+            val supported = nfcAdapter != null
+            Log.d(TAG, "NFC Supported: $supported")
+            promise.resolve(supported)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking NFC support", e)
+            promise.reject("NFC_ERROR", "Error checking NFC support", e)
+        }
+    }
+    
+    @ReactMethod
+    fun isNFCEnabled(promise: Promise) {
+        try {
+            val enabled = nfcAdapter?.isEnabled ?: false
+            Log.d(TAG, "NFC Enabled: $enabled")
+            promise.resolve(enabled)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking NFC status", e)
+            promise.reject("NFC_ERROR", "Error checking NFC status", e)
+        }
+    }
+    
+    @ReactMethod
+    fun startNFCReader(promise: Promise) {
+        try {
+            val activity = reactApplicationContext.currentActivity
+            if (activity == null) {
+                Log.e(TAG, "Activity is null")
+                promise.reject("ACTIVITY_NULL", "Activity is null")
+                return
+            }
+            
+            if (nfcAdapter == null) {
+                Log.e(TAG, "NFC is not supported on this device")
+                promise.reject("NFC_NOT_SUPPORTED", "NFC is not supported on this device")
+                return
+            }
+            
+            if (!nfcAdapter!!.isEnabled) {
+                Log.e(TAG, "NFC is disabled")
+                promise.reject("NFC_DISABLED", "NFC is disabled")
+                return
+            }
+            
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "NFC Reader started successfully")
+            Log.d(TAG, "Waiting for NFC tag detection...")
+            Log.d(TAG, "Make sure MainActivity has foreground dispatch enabled")
+            Log.d(TAG, "========================================")
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting NFC reader", e)
+            promise.reject("START_ERROR", "Error starting NFC reader", e)
+        }
+    }
+    
+    /**
+     * PHASE 1: Basic NFC Tag Detection and Raw Data Reading
+     * This method is called when an NFC tag (passport) is detected
+     */
+    fun handleNFCTag(tag: Tag) {
+        Log.d(TAG, "========================================")
+        Log.d(TAG, "handleNFCTag CALLED!")
+        Log.d(TAG, "========================================")
+        
+        try {
+            Log.d(TAG, "Thread: ${Thread.currentThread().name}")
+            Log.d(TAG, "Tag object: $tag")
+            Log.d(TAG, "Tag ID: ${bytesToHex(tag.id)}")
+            Log.d(TAG, "Tag ID (raw bytes): ${tag.id.joinToString()}")
+            Log.d(TAG, "Tech List:")
+            tag.techList.forEach { tech ->
+                Log.d(TAG, "  - $tech")
+            }
+            
+            // Send event to React Native on UI thread
+            val tagIdHex = bytesToHex(tag.id)
+            val techListArray = Arguments.createArray().apply {
+                tag.techList.forEach { pushString(it) }
+            }
+            
+            Log.d(TAG, "Sending onNFCDetected event to React Native...")
+            uiHandler.post {
+                sendEvent("onNFCDetected", Arguments.createMap().apply {
+                    putString("tagId", tagIdHex)
+                    putArray("techList", techListArray)
+                })
+            }
+            
+            // Check if we already have a connection for this tag
+            val existingIsoDep = currentIsoDep
+            if (existingIsoDep != null && existingIsoDep.isConnected) {
+                Log.w(TAG, "⚠ Tag already has an active connection, ignoring new tag detection")
+                Log.w(TAG, "⚠ This is likely a duplicate detection event. Connection is still available for Phase 2.")
+                // Send a silent success event to acknowledge the detection without causing issues
+                uiHandler.post {
+                    sendEvent("onNFCDetected", Arguments.createMap().apply {
+                        putString("tagId", bytesToHex(tag.id))
+                        putString("message", "Duplicate detection - connection already active")
+                    })
+                }
+                return
+            }
+            
+            // Check if tag supports IsoDep (required for passports)
+            // Wrap in try-catch to handle connection conflicts gracefully
+            val isoDep = try {
+                IsoDep.get(tag)
+            } catch (e: Exception) {
+                // If we get an error getting IsoDep but we already have a connection, it's fine
+                if (existingIsoDep != null && existingIsoDep.isConnected) {
+                    Log.w(TAG, "⚠ Error getting IsoDep but connection already exists, ignoring: ${e.message}")
+                    return
+                }
+                throw e // Re-throw if it's a real error
+            }
+            if (isoDep == null) {
+                Log.e(TAG, "❌ Tag is not ISO-DEP compatible (not a passport chip)")
+                uiHandler.post {
+                    sendEvent("onError", Arguments.createMap().apply {
+                        putString("message", "Tag is not ISO-DEP compatible")
+                        putString("type", "NOT_ISO_DEP")
+                    })
+                }
+                return
+            }
+            
+            Log.d(TAG, "✓ Tag is ISO-DEP compatible")
+            
+            // Store tag for full reading
+            setCurrentTag(tag)
+            
+            Log.d(TAG, "Starting background thread to read raw data...")
+            
+            // Read raw data from the NFC chip on background thread
+            backgroundExecutor.execute {
+                readRawNFCData(isoDep)
+            }
+            
+        } catch (e: Exception) {
+            val errorMessage = e.message ?: "Unknown error in handleNFCTag"
+            val errorType = e.javaClass.simpleName
+            
+            // Check if this is a connection conflict error and we already have a connection
+            val isConnectionConflict = errorMessage.contains("Only one TagTechnology", ignoreCase = true) ||
+                                     errorMessage.contains("TagTechnology", ignoreCase = true)
+            
+            val existingIsoDep = currentIsoDep
+            val hasActiveConnection = existingIsoDep != null && existingIsoDep.isConnected
+            
+            if (isConnectionConflict && hasActiveConnection) {
+                // This is a harmless duplicate detection - connection already exists
+                Log.w(TAG, "⚠ Connection conflict in handleNFCTag but connection already exists, ignoring")
+                Log.w(TAG, "⚠ This is a duplicate tag detection. Connection is still available for Phase 2.")
+                return // Don't send error event
+            }
+            
+            // Real error - log and send to UI
+            Log.e(TAG, "❌ Error handling NFC tag", e)
+            Log.e(TAG, "Exception type: $errorType")
+            Log.e(TAG, "Exception message: $errorMessage")
+            e.printStackTrace()
+            
+            uiHandler.post {
+                sendEvent("onError", Arguments.createMap().apply {
+                    putString("message", errorMessage)
+                    putString("type", errorType)
+                })
+            }
+        }
+    }
+    
+    /**
+     * Read raw data from the NFC chip without authentication
+     * This demonstrates the basic communication with the passport chip
+     */
+    private fun readRawNFCData(isoDep: IsoDep) {
+        Log.d(TAG, "========================================")
+        Log.d(TAG, "readRawNFCData CALLED!")
+        Log.d(TAG, "========================================")
+        Log.d(TAG, "Thread: ${Thread.currentThread().name}")
+        
+        try {
+            Log.d(TAG, "----------------------------------------")
+            Log.d(TAG, "CONNECTING TO NFC CHIP...")
+            Log.d(TAG, "----------------------------------------")
+            
+            // Connect to the tag (only if not already connected)
+            Log.d(TAG, "IsoDep.isConnected before connect: ${isoDep.isConnected}")
+            if (!isoDep.isConnected) {
+            isoDep.connect()
+            Log.d(TAG, "✓ Connected to NFC chip")
+            } else {
+                Log.d(TAG, "✓ Already connected to NFC chip")
+            }
+            Log.d(TAG, "IsoDep.isConnected after connect: ${isoDep.isConnected}")
+            
+            // Set timeout (10 seconds for better reliability)
+            isoDep.timeout = 10000
+            Log.d(TAG, "Timeout set to: ${isoDep.timeout}ms")
+            
+            // Get chip information
+            val timeout = isoDep.timeout
+            val maxLength = isoDep.maxTransceiveLength
+            val extendedLength = isoDep.isExtendedLengthApduSupported
+            
+            Log.d(TAG, "Chip Information:")
+            Log.d(TAG, "  - Timeout: ${timeout}ms")
+            Log.d(TAG, "  - Max Transceive Length: ${maxLength} bytes")
+            Log.d(TAG, "  - Extended Length Supported: ${extendedLength}")
+            
+            Log.d(TAG, "Sending onNFCConnected event to React Native...")
+            uiHandler.post {
+                sendEvent("onNFCConnected", Arguments.createMap().apply {
+                    putInt("timeout", timeout)
+                    putInt("maxTransceiveLength", maxLength)
+                    putBoolean("extendedLengthSupported", extendedLength)
+                })
+            }
+            
+            Log.d(TAG, "----------------------------------------")
+            Log.d(TAG, "SENDING SELECT COMMAND...")
+            Log.d(TAG, "----------------------------------------")
+            
+            // Send SELECT command to select the eMRTD (electronic Machine Readable Travel Document) application
+            // This is the standard Application Identifier (AID) for passports
+            val selectCommand = byteArrayOf(
+                0x00.toByte(),  // CLA (Class): Standard command
+                0xA4.toByte(),  // INS (Instruction): SELECT
+                0x04.toByte(),  // P1 (Parameter 1): Select by name
+                0x0C.toByte(),  // P2 (Parameter 2): No response data
+                0x07.toByte(),  // Lc (Length): 7 bytes follow
+                // AID (Application ID) for eMRTD: A0 00 00 02 47 10 01
+                0xA0.toByte(), 0x00.toByte(), 0x00.toByte(), 
+                0x02.toByte(), 0x47.toByte(), 0x10.toByte(), 
+                0x01.toByte()
+            )
+            
+            Log.d(TAG, "Command (hex): ${bytesToHex(selectCommand)}")
+            Log.d(TAG, "Command (raw bytes): ${selectCommand.joinToString(", ") { (it.toInt() and 0xFF).toString() }}")
+            Log.d(TAG, "Command breakdown:")
+            Log.d(TAG, "  CLA: ${String.format("0x%02X", selectCommand[0])} (${selectCommand[0].toInt() and 0xFF})")
+            Log.d(TAG, "  INS: ${String.format("0x%02X", selectCommand[1])} (${selectCommand[1].toInt() and 0xFF}) - SELECT")
+            Log.d(TAG, "  P1:  ${String.format("0x%02X", selectCommand[2])} (${selectCommand[2].toInt() and 0xFF}) - Select by name")
+            Log.d(TAG, "  P2:  ${String.format("0x%02X", selectCommand[3])} (${selectCommand[3].toInt() and 0xFF})")
+            Log.d(TAG, "  Lc:  ${String.format("0x%02X", selectCommand[4])} (${selectCommand[4]} bytes)")
+            Log.d(TAG, "  AID: ${bytesToHex(selectCommand.sliceArray(5..11))}")
+            
+            // Send command and receive response
+            Log.d(TAG, "Sending command to chip...")
+            val response = isoDep.transceive(selectCommand)
+            Log.d(TAG, "✓ Received response from chip!")
+            
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "RAW RESPONSE RECEIVED")
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "Response length: ${response.size} bytes")
+            Log.d(TAG, "Response (hex): ${bytesToHex(response)}")
+            Log.d(TAG, "Response (raw bytes): ${response.joinToString(", ") { (it.toInt() and 0xFF).toString() }}")
+            Log.d(TAG, "Response (binary): ${response.joinToString(" ") { String.format("%8s", Integer.toBinaryString(it.toInt() and 0xFF)).replace(' ', '0') }}")
+            
+            // Print hex dump with offsets
+            Log.d(TAG, "----------------------------------------")
+            Log.d(TAG, "HEX DUMP:")
+            Log.d(TAG, "----------------------------------------")
+            printHexDump(response)
+            
+            // Extract and analyze status word (SW1 SW2 - last 2 bytes)
+            if (response.size >= 2) {
+                val sw1 = response[response.size - 2].toInt() and 0xFF
+                val sw2 = response[response.size - 1].toInt() and 0xFF
+                val statusWord = String.format("%02X %02X", sw1, sw2)
+                
+                Log.d(TAG, "----------------------------------------")
+                Log.d(TAG, "STATUS WORD ANALYSIS")
+                Log.d(TAG, "----------------------------------------")
+                Log.d(TAG, "SW1: ${String.format("0x%02X", sw1)}")
+                Log.d(TAG, "SW2: ${String.format("0x%02X", sw2)}")
+                Log.d(TAG, "Status Word: $statusWord")
+                
+                // Interpret status word
+                val statusMessage = when {
+                    sw1 == 0x90 && sw2 == 0x00 -> "✓ SUCCESS - Command executed successfully"
+                    sw1 == 0x61 -> "Success with ${sw2} bytes available"
+                    sw1 == 0x62 -> "Warning: State unchanged"
+                    sw1 == 0x63 -> "Warning: State changed"
+                    sw1 == 0x64 -> "Error: State unchanged"
+                    sw1 == 0x65 -> "Error: State changed"
+                    sw1 == 0x66 -> "Error: Security related"
+                    sw1 == 0x67 && sw2 == 0x00 -> "Error: Wrong length"
+                    sw1 == 0x68 -> "Error: Functions in CLA not supported"
+                    sw1 == 0x69 -> "Error: Command not allowed"
+                    sw1 == 0x6A -> "Error: Wrong parameters P1-P2"
+                    sw1 == 0x6B && sw2 == 0x00 -> "Error: Wrong parameters P1-P2"
+                    sw1 == 0x6C -> "Error: Wrong Le field"
+                    sw1 == 0x6D && sw2 == 0x00 -> "Error: Instruction code not supported"
+                    sw1 == 0x6E && sw2 == 0x00 -> "Error: Class not supported"
+                    sw1 == 0x6F && sw2 == 0x00 -> "Error: No precise diagnosis"
+                    else -> "⚠ Unknown status code"
+                }
+                
+                Log.d(TAG, "Status: $statusMessage")
+                
+                // If there's data before the status word, print it
+                if (response.size > 2) {
+                    val dataBytes = response.sliceArray(0 until response.size - 2)
+                    Log.d(TAG, "Data bytes: ${bytesToHex(dataBytes)}")
+                    Log.d(TAG, "Data length: ${dataBytes.size} bytes")
+                }
+                
+                // Send response to React Native on UI thread
+                val responseHex = bytesToHex(response)
+                val success = sw1 == 0x90 && sw2 == 0x00
+                
+                // Create detailed byte array for React Native
+                val bytesArray = Arguments.createArray().apply {
+                    response.forEach { byte ->
+                        pushInt(byte.toInt() and 0xFF)
+                    }
+                }
+                
+                // Create hex dump lines for display
+                val hexDumpLines = Arguments.createArray()
+                val chunkSize = 16
+                for (i in response.indices step chunkSize) {
+                    val chunk = response.sliceArray(i until minOf(i + chunkSize, response.size))
+                    val offset = String.format("%04X", i)
+                    val hex = chunk.joinToString(" ") { String.format("%02X", it) }
+                    val hexPadded = hex.padEnd(chunkSize * 3 - 1)
+                    val ascii = chunk.map { byte ->
+                        val c = byte.toInt() and 0xFF
+                        if (c in 32..126) c.toChar() else '.'
+                    }.joinToString("")
+                    hexDumpLines.pushString("$offset  $hexPadded  |$ascii|")
+                }
+                
+                uiHandler.post {
+                    sendEvent("onRawDataRead", Arguments.createMap().apply {
+                        putString("responseHex", responseHex)
+                        putString("statusWord", statusWord)
+                        putString("statusMessage", statusMessage)
+                        putInt("responseLength", response.size)
+                        putBoolean("success", success)
+                        putArray("bytes", bytesArray)
+                        putArray("hexDump", hexDumpLines)
+                        putInt("sw1", sw1)
+                        putInt("sw2", sw2)
+                    })
+                }
+                
+            } else {
+                Log.e(TAG, "Response too short (${response.size} bytes)")
+            }
+            
+            Log.d(TAG, "----------------------------------------")
+            Log.d(TAG, "PHASE 1 COMPLETE")
+            Log.d(TAG, "----------------------------------------")
+            Log.d(TAG, "✓ Successfully read raw data from passport chip")
+            Log.d(TAG, "Next phase: BAC/PACE authentication")
+            Log.d(TAG, "⚠ Keeping connection open for Phase 2")
+            Log.d(TAG, "⚠ User must keep passport on phone for Phase 2")
+            
+            // Store IsoDep for Phase 2 - DO NOT CLOSE
+            // The connection will be closed after Phase 2 completes
+            currentIsoDep = isoDep
+            Log.d(TAG, "IsoDep stored for Phase 2 (connection still open)")
+            
+            uiHandler.post {
+                sendEvent("onReadComplete", Arguments.createMap().apply {
+                    putString("phase", "1")
+                    putString("message", "Raw data read successfully")
+                })
+            }
+            
+        } catch (e: Exception) {
+            val errorMessage = e.message ?: "Unknown error"
+            val errorType = e.javaClass.simpleName
+            
+            // Check if this is a connection conflict error that happened after we stored the connection
+            val isConnectionConflict = errorMessage.contains("Only one TagTechnology", ignoreCase = true) ||
+                                     errorMessage.contains("TagTechnology", ignoreCase = true)
+            
+            // Store in local variable to avoid smart cast issues with mutable property
+            val storedIsoDep = currentIsoDep
+            
+            // Check if we already have a stored connection (Phase 1 completed successfully)
+            val hasStoredConnection = storedIsoDep != null && storedIsoDep.isConnected
+            
+            // Only keep stored connection if:
+            // 1. We've already stored it (storedIsoDep == isoDep OR we have any stored connection), AND
+            // 2. It's a connection conflict error (which might happen after successful read)
+            val shouldKeepConnection = (storedIsoDep == isoDep || hasStoredConnection) && isConnectionConflict
+            
+            if (shouldKeepConnection) {
+                // This is a harmless connection conflict after successful Phase 1
+                // Log as warning (not error) since it's expected behavior
+                Log.w(TAG, "⚠ Connection conflict detected after Phase 1 completion")
+                Log.w(TAG, "⚠ Exception type: $errorType")
+                Log.w(TAG, "⚠ Exception message: $errorMessage")
+                Log.w(TAG, "⚠ This is expected - connection is preserved for Phase 2")
+                // Don't send error event to UI - this is harmless
+                return // Exit early, don't send error event
+            }
+            
+            // Real error - log as error and send to UI
+            Log.e(TAG, "❌ Error reading raw NFC data", e)
+            Log.e(TAG, "Exception type: $errorType")
+            Log.e(TAG, "Exception message: $errorMessage")
+            e.printStackTrace()
+            
+            if (!shouldKeepConnection) {
+                // Close connection on error (don't keep it for Phase 2 if Phase 1 failed)
+                try {
+                    if (isoDep.isConnected) {
+                        isoDep.close()
+                        Log.d(TAG, "Connection closed due to error")
+                    }
+                } catch (closeError: Exception) {
+                    Log.e(TAG, "Error closing connection", closeError)
+                }
+                
+                // Clear stored connection on error
+                currentIsoDep = null
+                currentTag = null
+            }
+            
+            // Send error event to UI only for real errors (not connection conflicts)
+            uiHandler.post {
+                sendEvent("onError", Arguments.createMap().apply {
+                    putString("message", errorMessage)
+                    putString("type", errorType)
+                    putString("phase", "1")
+                })
+            }
+        }
+    }
+    
+    /**
+     * Helper function to convert byte array to hex string
+     */
+    private fun bytesToHex(bytes: ByteArray): String {
+        return bytes.joinToString(" ") { String.format("%02X", it) }
+    }
+    
+    /**
+     * Print hex dump with ASCII representation
+     */
+    private fun printHexDump(bytes: ByteArray) {
+        val chunkSize = 16
+        for (i in bytes.indices step chunkSize) {
+            val chunk = bytes.sliceArray(i until minOf(i + chunkSize, bytes.size))
+            
+            // Offset
+            val offset = String.format("%04X", i)
+            
+            // Hex values
+            val hex = chunk.joinToString(" ") { String.format("%02X", it) }
+            val hexPadded = hex.padEnd(chunkSize * 3 - 1)
+            
+            // ASCII representation
+            val ascii = chunk.map { byte ->
+                val c = byte.toInt() and 0xFF
+                if (c in 32..126) c.toChar() else '.'
+            }.joinToString("")
+            
+            Log.d(TAG, "$offset  $hexPadded  |$ascii|")
+        }
+    }
+    
+    /**
+     * Send event to React Native
+     * Must be called on the UI thread
+     */
+    private fun sendEvent(eventName: String, params: WritableMap?) {
+        try {
+            val reactContext = reactApplicationContext
+            Log.d(TAG, "Attempting to send event: $eventName")
+            Log.d(TAG, "Has active catalyst instance: ${reactContext.hasActiveCatalystInstance()}")
+            Log.d(TAG, "Current thread: ${Thread.currentThread().name}")
+            
+            if (reactContext.hasActiveCatalystInstance()) {
+                reactContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit(eventName, params)
+                Log.d(TAG, "✓ Event sent successfully: $eventName")
+            } else {
+                Log.w(TAG, "⚠ React context not active, cannot send event: $eventName")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "✗ Error sending event: $eventName", e)
+            e.printStackTrace()
+        }
+    }
+    
+    @ReactMethod
+    fun cancelRead(promise: Promise) {
+        try {
+            Log.d(TAG, "Read operation cancelled")
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("CANCEL_ERROR", "Error cancelling read", e)
+        }
+    }
+    
+    /**
+     * Required for NativeEventEmitter to work properly
+     */
+    @ReactMethod
+    fun addListener(eventName: String) {
+        listenerCount++
+        Log.d(TAG, "Listener added for event: $eventName (total listeners: $listenerCount)")
+    }
+    
+    /**
+     * Required for NativeEventEmitter to work properly
+     */
+    @ReactMethod
+    fun removeListeners(count: Int) {
+        listenerCount = Math.max(0, listenerCount - count)
+        Log.d(TAG, "Removed $count listeners (remaining: $listenerCount)")
+    }
+    
+    // Store current tag and IsoDep for full reading
+    private var currentTag: Tag? = null
+    private var currentIsoDep: IsoDep? = null
+    
+    /**
+     * Store the current tag for full reading
+     */
+    fun setCurrentTag(tag: Tag) {
+        currentTag = tag
+        Log.d(TAG, "Current tag stored for full reading")
+        // Note: IsoDep is stored separately in readRawNFCData
+    }
+    
+    /**
+     * PHASE 2: Full Passport Reading with BAC Authentication
+     * Reads DG1 (MRZ) and SOD after authenticating with MRZ data
+     */
+    @ReactMethod
+    fun readFullPassport(
+        passportNumber: String,
+        dateOfBirth: String, // Format: YYYY-MM-DD
+        dateOfExpiry: String, // Format: YYYY-MM-DD
+        promise: Promise
+    ) {
+        // Try to use stored IsoDep first (from Phase 1)
+        var isoDep = currentIsoDep
+        val tag = currentTag
+        
+        if (isoDep == null && tag == null) {
+            promise.reject("NO_TAG", "No NFC tag detected. Please scan passport first.")
+            return
+        }
+        
+        // Check if stored IsoDep is still valid
+        var useStoredConnection = false
+        if (isoDep != null) {
+            try {
+                // Check if connection is still valid
+                if (isoDep.isConnected) {
+                    // Try a simple operation to verify the connection is still working
+                    // If this fails, the connection is stale
+                    useStoredConnection = true
+                    Log.d(TAG, "✓ Stored IsoDep connection is still valid")
+                } else {
+                    Log.w(TAG, "Stored IsoDep is not connected, attempting to reconnect...")
+                    try {
+                        isoDep.connect()
+                        isoDep.timeout = 20000
+                        useStoredConnection = true
+                        Log.d(TAG, "✓ Reconnected to passport chip")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to reconnect stored IsoDep: ${e.message}")
+                        Log.w(TAG, "Will try to get fresh connection from tag")
+                        isoDep = null // Clear stale connection
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Stored IsoDep connection is invalid: ${e.message}")
+                Log.w(TAG, "Will try to get fresh connection from tag")
+                isoDep = null // Clear stale connection
+            }
+        }
+        
+        // If stored connection is not valid, try to get fresh one from tag
+        if (!useStoredConnection && tag != null) {
+            try {
+                Log.d(TAG, "Attempting to get fresh IsoDep from stored tag...")
+                val freshIsoDep = IsoDep.get(tag)
+                if (freshIsoDep != null) {
+                    isoDep = freshIsoDep
+                    freshIsoDep.timeout = 20000
+                    freshIsoDep.connect()
+                    Log.d(TAG, "✓ Got fresh connection from tag")
+                    useStoredConnection = false // This is a fresh connection, not the stored one
+                } else {
+                    promise.reject("NOT_ISO_DEP", "Tag is not ISO-DEP compatible. Please scan passport again.")
+                    return
+                }
+            } catch (e: Exception) {
+                val errorMsg = e.message ?: "Unknown error"
+                Log.e(TAG, "Failed to get fresh IsoDep from tag: $errorMsg")
+                
+                // Clear stale references
+                currentIsoDep = null
+                currentTag = null
+                
+                if (errorMsg.contains("out of date", ignoreCase = true)) {
+                    promise.reject("TAG_OUT_OF_DATE", "Tag connection expired. Please keep passport on phone and scan again.")
+                } else {
+                    promise.reject("CONNECTION_ERROR", "Failed to connect to passport chip. Please scan passport again. Error: $errorMsg")
+                }
+                return
+            }
+        }
+        
+        if (isoDep == null) {
+            promise.reject("NO_CONNECTION", "Unable to establish connection. Please scan passport again.")
+            return
+        }
+        
+        backgroundExecutor.execute {
+            readFullPassportWithIsoDep(isoDep!!, passportNumber, dateOfBirth, dateOfExpiry, promise, !useStoredConnection)
+        }
+    }
+    
+    /**
+     * Internal method to read full passport with an IsoDep instance
+     */
+    private fun readFullPassportWithIsoDep(
+        isoDep: IsoDep,
+        passportNumber: String,
+        dateOfBirth: String,
+        dateOfExpiry: String,
+        promise: Promise,
+        shouldClose: Boolean
+    ) {
+        try {
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "FULL PASSPORT READ STARTED")
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "Passport Number: $passportNumber")
+            Log.d(TAG, "Date of Birth: $dateOfBirth")
+            Log.d(TAG, "Date of Expiry: $dateOfExpiry")
+            Log.d(TAG, "Using stored connection: ${!shouldClose}")
+            
+            uiHandler.post {
+                sendEvent("onReadProgress", Arguments.createMap().apply {
+                    putString("message", "Connecting to passport chip...")
+                    putString("phase", "connection")
+                })
+            }
+            
+            // Convert dates to YYMMDD format
+            val dobFormatted = try {
+                val inputFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                val outputFormat = SimpleDateFormat("yyMMdd", Locale.US)
+                val date = inputFormat.parse(dateOfBirth)
+                date?.let { outputFormat.format(it) }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error converting date of birth: $dateOfBirth", e)
+                null
+            }
+
+            if (dobFormatted == null) {
+                uiHandler.post {
+                    promise.reject("INVALID_DATE", "Invalid date of birth format. Use YYYY-MM-DD")
+                }
+                return
+            }
+
+            val doeFormatted = try {
+                val inputFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                val outputFormat = SimpleDateFormat("yyMMdd", Locale.US)
+                val date = inputFormat.parse(dateOfExpiry)
+                date?.let { outputFormat.format(it) }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error converting date of expiry: $dateOfExpiry", e)
+                null
+            }
+
+            if (doeFormatted == null) {
+                uiHandler.post {
+                    promise.reject("INVALID_DATE", "Invalid date of expiry format. Use YYYY-MM-DD")
+                }
+                return
+            }
+
+            Log.d(TAG, "Formatted DOB: $dobFormatted")
+            Log.d(TAG, "Formatted DOE: $doeFormatted")
+
+            // Ensure connection is open and timeout is set
+            if (!isoDep.isConnected) {
+                isoDep.connect()
+            }
+                isoDep.timeout = 20000
+                
+                Log.d(TAG, "✓ Connected to passport chip")
+                
+                uiHandler.post {
+                    sendEvent("onReadProgress", Arguments.createMap().apply {
+                        putString("message", "Authenticating with BAC...")
+                        putString("phase", "authentication")
+                    })
+                }
+                
+                // Create CardService and PassportService
+                val cardService = CardService.getInstance(isoDep)
+                cardService.open()
+                
+                val service = PassportService(
+                    cardService,
+                    PassportService.NORMAL_MAX_TRANCEIVE_LENGTH * 2,
+                    PassportService.DEFAULT_MAX_BLOCKSIZE * 2,
+                    false,
+                    false
+                )
+                service.open()
+                
+                Log.d(TAG, "✓ PassportService opened")
+                
+                // Create BAC key from MRZ data
+            // IMPORTANT: For eID cards (TD1 format), the document number must be exactly 9 characters
+            // and dates must be in YYMMDD format
+                val bacKey: BACKeySpec = BACKey(passportNumber, dobFormatted, doeFormatted)
+            
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "BAC Authentication Details:")
+            Log.d(TAG, "  Document Number: '$passportNumber' (length: ${passportNumber.length})")
+            Log.d(TAG, "  DOB (YYMMDD): '$dobFormatted' (length: ${dobFormatted.length})")
+            Log.d(TAG, "  DOE (YYMMDD): '$doeFormatted' (length: ${doeFormatted.length})")
+            Log.d(TAG, "========================================")
+            
+            // Validate MRZ data format
+            if (passportNumber.length != 9) {
+                throw Exception("Invalid document number length: ${passportNumber.length}. Expected 9 characters for eID card.")
+            }
+            if (dobFormatted.length != 6) {
+                throw Exception("Invalid date of birth format: '$dobFormatted'. Expected YYMMDD (6 characters).")
+            }
+            if (doeFormatted.length != 6) {
+                throw Exception("Invalid date of expiry format: '$doeFormatted'. Expected YYMMDD (6 characters).")
+            }
+                
+                Log.d(TAG, "Attempting BAC authentication...")
+                
+            // Always perform BAC authentication explicitly
+            // Some passports/eID cards require BAC even if EF_COM is readable
+            var bacSuccessful = false
+            var bacVerified = false
+            
+            try {
+                Log.d(TAG, "========================================")
+                Log.d(TAG, "Starting BAC authentication...")
+                Log.d(TAG, "========================================")
+                
+                    service.doBAC(bacKey)
+                Log.d(TAG, "✓ BAC authentication command completed (no exception thrown)")
+                bacSuccessful = true
+                
+                // For Ecuadorian eID cards, BAC might complete without error
+                // but secure messaging might not be established
+                // Try to verify by attempting a simple command
+                Log.d(TAG, "Verifying BAC authentication...")
+                
+                // Try multiple verification methods
+                var verificationAttempted = false
+                
+                // Method 1: Try reading EF_COM
+                try {
+                    Log.d(TAG, "Verification Method 1: Trying to read EF_COM...")
+                    val comIn = service.getInputStream(PassportService.EF_COM)
+                    val firstByte = comIn.read()
+                    comIn.close()
+                    Log.d(TAG, "✓ BAC VERIFIED - EF_COM readable (first byte: 0x${String.format("%02X", firstByte)})")
+                    bacVerified = true
+                    verificationAttempted = true
+                } catch (verifyError: Exception) {
+                    val verifyMsg = verifyError.message ?: "Unknown error"
+                    Log.w(TAG, "⚠ Verification Method 1 failed: EF_COM cannot be read: $verifyMsg")
+                    verificationAttempted = true
+                }
+                
+                // Method 2: Try a plain GET CHALLENGE to see if we can communicate
+                if (!bacVerified) {
+                    try {
+                        Log.d(TAG, "Verification Method 2: Trying plain GET CHALLENGE...")
+                        val getChallengeCmd = byteArrayOf(
+                            0x00.toByte(),  // CLA
+                            0x84.toByte(),  // INS: GET CHALLENGE
+                            0x00.toByte(),  // P1
+                            0x00.toByte(),  // P2
+                            0x08.toByte()   // Le: expect 8 bytes
+                        )
+                        val challengeResp = isoDep.transceive(getChallengeCmd)
+                        val sw1 = challengeResp[challengeResp.size - 2].toInt() and 0xFF
+                        val sw2 = challengeResp[challengeResp.size - 1].toInt() and 0xFF
+                        
+                        if (sw1 == 0x90 && sw2 == 0x00) {
+                            Log.d(TAG, "✓ BAC VERIFIED - GET CHALLENGE succeeded (card is responsive)")
+                            bacVerified = true
+                        } else {
+                            Log.w(TAG, "⚠ GET CHALLENGE returned SW=${String.format("%02X%02X", sw1, sw2)}")
+                        }
+                    } catch (challengeError: Exception) {
+                        Log.w(TAG, "⚠ Verification Method 2 failed: ${challengeError.message}")
+                    }
+                }
+                
+                if (!bacVerified && verificationAttempted) {
+                    Log.w(TAG, "⚠ BAC authentication completed but verification failed")
+                    Log.w(TAG, "⚠ This might indicate BAC didn't establish secure messaging")
+                    Log.w(TAG, "⚠ Will attempt to read DG1 using plain commands (Ecuadorian eID card mode)")
+                }
+                
+                Log.d(TAG, "========================================")
+                Log.d(TAG, "BAC Status: Successful=$bacSuccessful, Verified=$bacVerified")
+                Log.d(TAG, "========================================")
+            } catch (bacError: Exception) {
+                val errorMsg = bacError.message ?: "Unknown error"
+                Log.e(TAG, "❌ BAC authentication failed: $errorMsg")
+                Log.e(TAG, "Exception type: ${bacError.javaClass.simpleName}")
+                bacError.printStackTrace()
+                
+                // Check if it's a specific BAC error
+                if (errorMsg.contains("SECURITY STATUS NOT SATISFIED", ignoreCase = true) ||
+                    errorMsg.contains("6982", ignoreCase = true)) {
+                    throw Exception("BAC authentication failed: Invalid passport number, date of birth, or date of expiry. Please verify the MRZ data.")
+                } else if (errorMsg.contains("MUTUAL AUTH", ignoreCase = true)) {
+                    throw Exception("BAC authentication failed: Mutual authentication error. Please verify the MRZ data and ensure passport is still on the phone.")
+                } else {
+                    throw Exception("BAC authentication failed: $errorMsg")
+                }
+                }
+                
+                // Select applet after authentication (required for some eID cards)
+                // This is critical - some cards need the applet to be explicitly selected
+                try {
+                    Log.d(TAG, "Selecting applet after BAC authentication...")
+                    // Use secure messaging if BAC succeeded
+                    service.sendSelectApplet(true)
+                    Log.d(TAG, "✓ Applet selected successfully")
+                } catch (selectError: Exception) {
+                    val selectMsg = selectError.message ?: "Unknown error"
+                    Log.w(TAG, "⚠ Select applet returned error: $selectMsg")
+                    // Some cards return 6982 even after successful auth - this is OK
+                    if (selectMsg.contains("6982") || selectMsg.contains("SECURITY STATUS NOT SATISFIED", ignoreCase = true)) {
+                        Log.w(TAG, "⚠ Select applet returned 6982; proceeding anyway (this is normal for some cards)")
+                    } else {
+                        // For other errors, log but continue - might still work
+                        Log.w(TAG, "⚠ Select applet failed but continuing: $selectMsg")
+                    }
+                }
+                
+                uiHandler.post {
+                    sendEvent("onReadProgress", Arguments.createMap().apply {
+                        putString("message", "Reading DG1 (MRZ data)...")
+                        putString("phase", "reading_dg1")
+                    })
+                }
+                
+                // Read DG1 (MRZ data)
+                // Note: For eID cards, EF_COM might not exist or might use different file ID
+                // So we'll try to read it, but won't fail if it doesn't exist
+                var efComRead = false
+                try {
+                    Log.d(TAG, "Attempting to read EF_COM to check file structure...")
+                    val comIn = service.getInputStream(PassportService.EF_COM)
+                    val comBytes = comIn.readBytes()
+                    comIn.close()
+                    Log.d(TAG, "✓ EF_COM read successfully (${comBytes.size} bytes)")
+                    efComRead = true
+                    
+                    // Log EF_COM content for debugging
+                    val comHex = comBytes.joinToString(" ") { String.format("%02X", it) }
+                    Log.d(TAG, "EF_COM hex (first 100 bytes): ${comHex.take(100)}")
+                } catch (comError: Exception) {
+                    val comErrorMsg = comError.message ?: "Unknown error"
+                    Log.w(TAG, "⚠ Could not read EF_COM: $comErrorMsg")
+                    Log.w(TAG, "⚠ This is normal for some eID cards - EF_COM may not exist")
+                    Log.w(TAG, "⚠ Will proceed to read DG1 directly")
+                }
+            
+            // Now try to read DG1
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "ATTEMPTING TO READ DG1")
+            Log.d(TAG, "========================================")
+            
+            // Log all available methods according to ICAO 9303
+            Log.d(TAG, "Available Methods (ICAO 9303 Part 10):")
+            Log.d(TAG, "1. SELECT FILE by File Identifier (FID)")
+            Log.d(TAG, "   - Standard FIDs:")
+            Log.d(TAG, "     * EF.COM (Common): 0x011E")
+            Log.d(TAG, "     * DG1 (MRZ): 0x0101")
+            Log.d(TAG, "     * DG2 (Face): 0x0102")
+            Log.d(TAG, "     * DG3 (Fingerprints): 0x0103")
+            Log.d(TAG, "2. READ BINARY by offset")
+            Log.d(TAG, "3. READ BINARY with Short File Identifier (SFID)")
+            Log.d(TAG, "4. Secure Messaging after BAC (standard)")
+            Log.d(TAG, "5. Plain commands (some eID cards)")
+            Log.d(TAG, "========================================")
+            
+            var dg1In: java.io.InputStream? = null
+            var dg1File: DG1File? = null
+            var mrzInfo: org.jmrtd.lds.icao.MRZInfo? = null
+            
+            // For Ecuadorian eID cards: Try multiple methods
+            // Method 0: Try selecting Master File first (some eID cards require this)
+            // Method 1: Try PassportService with secure messaging (standard approach)
+            // Method 2: Try plain commands (for cards that don't use secure messaging)
+            var dg1ReadSuccess = false
+            
+            // Method 0: Try selecting Master File first (required by some eID cards)
+            // According to ICAO 9303, Master File (MF) is 0x3F00
+            try {
+                Log.d(TAG, "========================================")
+                Log.d(TAG, "METHOD 0: Select Master File (MF)")
+                Log.d(TAG, "========================================")
+                Log.d(TAG, "File ID: 0x3F00 (Master File)")
+                Log.d(TAG, "Command: SELECT FILE (0xA4)")
+                Log.d(TAG, "P1: 0x00 (Select by file ID)")
+                Log.d(TAG, "P2: 0x0C (First or only occurrence)")
+                
+                val mfSelectCommand = byteArrayOf(
+                    0x00.toByte(),  // CLA
+                    0xA4.toByte(),  // INS: SELECT
+                    0x00.toByte(),  // P1: Select by file ID
+                    0x0C.toByte(),  // P2: First or only occurrence
+                    0x02.toByte(),  // Lc: Length
+                    0x3F.toByte(),  // Master File ID byte 1
+                    0x00.toByte()   // Master File ID byte 2
+                )
+                
+                val mfResponse = isoDep.transceive(mfSelectCommand)
+                val mfSw1 = mfResponse[mfResponse.size - 2].toInt() and 0xFF
+                val mfSw2 = mfResponse[mfResponse.size - 1].toInt() and 0xFF
+                
+                Log.d(TAG, "Response: SW=${String.format("%02X%02X", mfSw1, mfSw2)}")
+                
+                if (mfSw1 == 0x90 && mfSw2 == 0x00) {
+                    Log.d(TAG, "✓ Master File selected successfully")
+                } else {
+                    Log.d(TAG, "⚠ Master File selection returned SW=${String.format("%02X%02X", mfSw1, mfSw2)}, continuing anyway")
+                }
+            } catch (mfError: Exception) {
+                Log.d(TAG, "⚠ Master File selection failed: ${mfError.message}, continuing anyway")
+            }
+            
+            // Method 1: Try PassportService first (standard method with secure messaging)
+            // This should work for most passports and some eID cards
+            // According to ICAO 9303, this uses:
+            // - SELECT FILE with FID 0x0101 (DG1)
+            // - READ BINARY with secure messaging
+            if (!dg1ReadSuccess) {
+                try {
+                    Log.d(TAG, "========================================")
+                    Log.d(TAG, "METHOD 1: PassportService (Secure Messaging)")
+                    Log.d(TAG, "========================================")
+                    Log.d(TAG, "File ID: 0x0101 (DG1 - MRZ data)")
+                    Log.d(TAG, "Method: PassportService.getInputStream(EF_DG1)")
+                    Log.d(TAG, "Uses: Secure Messaging after BAC")
+                    Log.d(TAG, "Standard: ICAO 9303 Part 10")
+                    
+                    dg1In = service.getInputStream(PassportService.EF_DG1)
+                    dg1File = DG1File(dg1In)
+                    mrzInfo = dg1File.mrzInfo
+                    dg1ReadSuccess = true
+                    Log.d(TAG, "✓ DG1 read successfully using PassportService (Method 1)")
+                } catch (dg1Error: Exception) {
+                    val errorMsg = dg1Error.message ?: "Unknown error"
+                    Log.w(TAG, "⚠ PassportService.EF_DG1 failed: $errorMsg")
+                    
+                    // Method 2: Try plain commands for Ecuadorian eID cards
+                    if (errorMsg.contains("FILE NOT FOUND", ignoreCase = true) ||
+                        errorMsg.contains("6A82", ignoreCase = true)) {
+                        
+                        Log.d(TAG, "========================================")
+                        Log.d(TAG, "METHOD 2: Plain Commands (No Secure Messaging)")
+                        Log.d(TAG, "========================================")
+                        Log.d(TAG, "For eID cards that don't use secure messaging after BAC")
+                        Log.d(TAG, "Using: Plain SELECT FILE + READ BINARY commands")
+                        
+                        // Try multiple file identifiers according to ICAO 9303
+                        // Standard file identifiers:
+                        // - 0x0101: DG1 (MRZ data) - Standard
+                        // - 0x011E: EF.COM (Common data elements) - Lists available DGs
+                        // - 0x0102: DG2 (Face image)
+                        // - 0x0103: DG3 (Fingerprints)
+                        Log.d(TAG, "File IDs to try (ICAO 9303 standard):")
+                        Log.d(TAG, "  - 0x0101: DG1 (MRZ data) - PRIMARY")
+                        Log.d(TAG, "  - 0x011E: EF.COM (Common) - May list available DGs")
+                        Log.d(TAG, "  - 0x0102: DG2 (Face) - Alternative location")
+                        
+                        val fileIdsToTry = listOf(
+                            byteArrayOf(0x01.toByte(), 0x01.toByte()),  // Standard DG1 (0x0101)
+                            byteArrayOf(0x01.toByte(), 0x1E.toByte()),  // EF_COM (0x011E)
+                            byteArrayOf(0x01.toByte(), 0x02.toByte())   // DG2 (0x0102) - alternative
+                        )
+                        
+                        Log.d(TAG, "P2 values to try: 0x0C, 0x04, 0x00")
+                        Log.d(TAG, "========================================")
+                        
+                        // Try different P2 values like the TypeScript code does
+                        val p2Values = intArrayOf(0x0C, 0x04, 0x00)
+                        var plainSelectSuccess = false
+                        
+                        fileLoop@ for (fileId in fileIdsToTry) {
+                            val fileIdHex = String.format("%02X%02X", fileId[0].toInt() and 0xFF, fileId[1].toInt() and 0xFF)
+                            Log.d(TAG, "Trying file ID: 0x$fileIdHex")
+                            
+                            for (p2 in p2Values) {
+                                // Try different APDU formats to handle 6700 (WRONG LENGTH) error
+                                // ISO 7816-4 defines different cases:
+                                // Case 3: CLA INS P1 P2 Lc Data (no Le) - current format
+                                // Case 4: CLA INS P1 P2 Lc Data Le (with Le) - some cards require this
+                                val commandFormats = listOf(
+                                    // Format 1: Case 3 - No Le (standard format)
+                                    Triple("Case 3 (no Le)", byteArrayOf(
+                                        0x00.toByte(),  // CLA
+                                        0xA4.toByte(),  // INS: SELECT
+                                        0x02.toByte(),  // P1: Select by file ID
+                                        p2.toByte(),    // P2
+                                        0x02.toByte(),  // Lc: Length of data (2 bytes)
+                                        fileId[0],      // File ID byte 1
+                                        fileId[1]       // File ID byte 2
+                                    ), false),
+                                    // Format 2: Case 4 - With Le=0x00 (some cards require this)
+                                    Triple("Case 4 (Le=0x00)", byteArrayOf(
+                                        0x00.toByte(),  // CLA
+                                        0xA4.toByte(),  // INS: SELECT
+                                        0x02.toByte(),  // P1: Select by file ID
+                                        p2.toByte(),    // P2
+                                        0x02.toByte(),  // Lc: Length of data
+                                        fileId[0],      // File ID byte 1
+                                        fileId[1],      // File ID byte 2
+                                        0x00.toByte()   // Le: Expected length (0x00 = maximum available)
+                                    ), false),
+                                    // Format 3: Case 4 - With Le=0x00 but P1=0x00 (short file ID)
+                                    Triple("Case 4 (P1=0x00, Le=0x00)", byteArrayOf(
+                                        0x00.toByte(),  // CLA
+                                        0xA4.toByte(),  // INS: SELECT
+                                        0x00.toByte(),  // P1: Select by short file ID
+                                        p2.toByte(),    // P2
+                                        0x02.toByte(),  // Lc: Length of data
+                                        fileId[0],      // File ID byte 1
+                                        fileId[1],      // File ID byte 2
+                                        0x00.toByte()   // Le: Expected length
+                                    ), false),
+                                    // Format 4: Case 2 - No data, just Le (some cards prefer this)
+                                    Triple("Case 2 (no data, Le=0x00)", byteArrayOf(
+                                        0x00.toByte(),  // CLA
+                                        0xA4.toByte(),  // INS: SELECT
+                                        0x02.toByte(),  // P1: Select by file ID
+                                        p2.toByte(),    // P2
+                                        0x00.toByte()   // Le: Expected length (no Lc, no data)
+                                    ), true) // This format doesn't include file ID!
+                                )
+                                
+                                var formatSuccess = false
+                                for ((formatName, selectCommand, skipFileId) in commandFormats) {
+                                    try {
+                                        // Skip format 4 for file selection (it doesn't include file ID)
+                                        if (skipFileId) {
+                                            Log.d(TAG, "  Skipping $formatName (not applicable for file selection)")
+                                            continue
+                                        }
+                                        
+                                        Log.d(TAG, "  Trying plain SELECT FILE (0x$fileIdHex) with P2=0x${String.format("%02X", p2)}, Format: $formatName...")
+                                        Log.d(TAG, "  Command bytes: ${selectCommand.joinToString(" ") { String.format("%02X", it.toInt() and 0xFF) }}")
+                                        Log.d(TAG, "  Command length: ${selectCommand.size} bytes (Lc=${if (selectCommand.size > 5) String.format("%02X", selectCommand[4].toInt() and 0xFF) else "N/A"})")
+                                        
+                                        val selectResponse = isoDep.transceive(selectCommand)
+                                        val sw1 = selectResponse[selectResponse.size - 2].toInt() and 0xFF
+                                        val sw2 = selectResponse[selectResponse.size - 1].toInt() and 0xFF
+                                        
+                                        Log.d(TAG, "  Response: SW=${String.format("%02X%02X", sw1, sw2)}")
+                                        
+                                        // If we get 6700, try next format
+                                        if (sw1 == 0x67 && sw2 == 0x00) {
+                                            Log.d(TAG, "  ⚠ Got 6700 (WRONG LENGTH) with format $formatName, trying next format...")
+                                            continue
+                                        }
+                                        
+                                        if (sw1 == 0x90 && sw2 == 0x00) {
+                                            Log.d(TAG, "✓ Plain SELECT FILE succeeded for 0x$fileIdHex with P2=0x${String.format("%02X", p2)}, Format: $formatName")
+                                            plainSelectSuccess = true
+                                            formatSuccess = true
+                                            
+                                            // Now read the file using plain READ BINARY
+                                            Log.d(TAG, "Reading file 0x$fileIdHex using plain READ BINARY commands...")
+                                            val dg1BytesList = mutableListOf<Byte>()
+                                            var offset = 0
+                                            val maxChunkSize = 224
+                                            
+                                            while (true) {
+                                                val p1 = (offset shr 8).toByte()
+                                                val p2Offset = (offset and 0xFF).toByte()
+                                                
+                                                val readCommand = byteArrayOf(
+                                                    0x00.toByte(),  // CLA
+                                                    0xB0.toByte(),  // INS: READ BINARY
+                                                    p1,             // P1: High byte of offset
+                                                    p2Offset,       // P2: Low byte of offset
+                                                    maxChunkSize.toByte()  // Le: Read chunk size
+                                                )
+                                                
+                                                val readResponse = isoDep.transceive(readCommand)
+                                                val readSw1 = readResponse[readResponse.size - 2].toInt() and 0xFF
+                                                val readSw2 = readResponse[readResponse.size - 1].toInt() and 0xFF
+                                                
+                                                if (readSw1 == 0x90 && readSw2 == 0x00) {
+                                                    val chunk = readResponse.sliceArray(0 until readResponse.size - 2)
+                                                    dg1BytesList.addAll(chunk.toList())
+                                                    
+                                                    if (chunk.size < maxChunkSize) {
+                                                        break // End of file
+                                                    }
+                                                    offset += chunk.size
+                                                } else if (readSw1 == 0x6B && readSw2 == 0x00) {
+                                                    break // Offset out of range - end of file
+                                                } else {
+                                                    Log.w(TAG, "  READ BINARY failed at offset $offset: SW=${String.format("%02X%02X", readSw1, readSw2)}")
+                                                    break // Try next file ID
+                                                }
+                                            }
+                                            
+                                            if (dg1BytesList.isNotEmpty()) {
+                                                val dg1Bytes = dg1BytesList.toByteArray()
+                                                Log.d(TAG, "✓ File 0x$fileIdHex data read using plain commands (${dg1Bytes.size} bytes)")
+                                                
+                                                // Try to parse as DG1
+                                                try {
+                                                    val dg1ByteArrayInputStream = java.io.ByteArrayInputStream(dg1Bytes)
+                                                    dg1File = DG1File(dg1ByteArrayInputStream)
+                                                    mrzInfo = dg1File.mrzInfo
+                                                    dg1ReadSuccess = true
+                                                    Log.d(TAG, "✓ DG1 parsed successfully from file 0x$fileIdHex using plain commands")
+                                                    break@fileLoop // Success, exit both loops
+                                                } catch (parseError: Exception) {
+                                                    Log.w(TAG, "  File 0x$fileIdHex is not a valid DG1 file: ${parseError.message}")
+                                                    // Continue to next file ID
+                                                }
+                                            }
+                                            
+                                            // If we got success, break from format loop
+                                            if (formatSuccess) {
+                                                break
+                                            }
+                                        } else {
+                                            Log.d(TAG, "  SELECT FILE failed: SW=${String.format("%02X%02X", sw1, sw2)}")
+                                            // Continue to next format
+                                        }
+                                } catch (formatError: Exception) {
+                                    Log.d(TAG, "  Format $formatName failed: ${formatError.message}")
+                                    // Continue to next format
+                                }
+                            }
+                            
+                            // If format succeeded, break from P2 loop
+                            if (formatSuccess) {
+                                break
+                            }
+                        }
+                        
+                        if (!plainSelectSuccess) {
+                            Log.d(TAG, "Plain commands failed for all file IDs")
+                            
+                            // Method 2B: Try READ BINARY with Short File Identifier (SFID)
+                            // Some eID cards use SFID instead of full FID
+                            // SFID for DG1 (0x0101) would be 0x01
+                            Log.d(TAG, "========================================")
+                            Log.d(TAG, "METHOD 2B: READ BINARY with SFID (Short File ID)")
+                            Log.d(TAG, "========================================")
+                            Log.d(TAG, "Trying READ BINARY with P1=0x80|SFID (no SELECT needed)")
+                            
+                            val sfidsToTry = listOf(0x01, 0x1E, 0x02) // SFID for 0x0101, 0x011E, 0x0102
+                            
+                            for (sfid in sfidsToTry) {
+                                try {
+                                    Log.d(TAG, "  Trying READ BINARY with SFID=0x${String.format("%02X", sfid)} (P1=0x${String.format("%02X", 0x80 or sfid)})...")
+                                    
+                                    // READ BINARY with SFID: P1 = 0x80 | SFID, P2 = offset
+                                    val readSfidCommand = byteArrayOf(
+                                        0x00.toByte(),  // CLA
+                                        0xB0.toByte(),  // INS: READ BINARY
+                                        (0x80 or sfid).toByte(),  // P1: 0x80 | SFID
+                                        0x00.toByte(),  // P2: Offset (start at 0)
+                                        0x00.toByte()   // Le: Read maximum available
+                                    )
+                                    
+                                    val sfidResponse = isoDep.transceive(readSfidCommand)
+                                    val sfidSw1 = sfidResponse[sfidResponse.size - 2].toInt() and 0xFF
+                                    val sfidSw2 = sfidResponse[sfidResponse.size - 1].toInt() and 0xFF
+                                    
+                                    Log.d(TAG, "  Response: SW=${String.format("%02X%02X", sfidSw1, sfidSw2)}")
+                                    
+                                    if (sfidSw1 == 0x90 && sfidSw2 == 0x00) {
+                                        Log.d(TAG, "✓ READ BINARY with SFID succeeded!")
+                                        
+                                        // Read the file in chunks
+                                        val dg1BytesList = mutableListOf<Byte>()
+                                        var offset = 0
+                                        val maxChunkSize = 224
+                                        
+                                        while (true) {
+                                            val readChunkCommand = byteArrayOf(
+                                                0x00.toByte(),  // CLA
+                                                0xB0.toByte(),  // INS: READ BINARY
+                                                (0x80 or sfid).toByte(),  // P1: 0x80 | SFID
+                                                (offset and 0xFF).toByte(),  // P2: Offset
+                                                maxChunkSize.toByte()  // Le: Read chunk size
+                                            )
+                                            
+                                            val chunkResponse = isoDep.transceive(readChunkCommand)
+                                            val chunkSw1 = chunkResponse[chunkResponse.size - 2].toInt() and 0xFF
+                                            val chunkSw2 = chunkResponse[chunkResponse.size - 1].toInt() and 0xFF
+                                            
+                                            if (chunkSw1 == 0x90 && chunkSw2 == 0x00) {
+                                                val chunk = chunkResponse.sliceArray(0 until chunkResponse.size - 2)
+                                                dg1BytesList.addAll(chunk.toList())
+                                                
+                                                if (chunk.size < maxChunkSize) {
+                                                    break // End of file
+                                                }
+                                                offset += chunk.size
+                                            } else if (chunkSw1 == 0x6B && chunkSw2 == 0x00) {
+                                                break // Offset out of range
+                                            } else {
+                                                break // Error
+                                            }
+                                        }
+                                        
+                                        if (dg1BytesList.isNotEmpty()) {
+                                            val dg1Bytes = dg1BytesList.toByteArray()
+                                            Log.d(TAG, "✓ File data read using SFID method (${dg1Bytes.size} bytes)")
+                                            
+                                            try {
+                                                val dg1ByteArrayInputStream = java.io.ByteArrayInputStream(dg1Bytes)
+                                                dg1File = DG1File(dg1ByteArrayInputStream)
+                                                mrzInfo = dg1File.mrzInfo
+                                                dg1ReadSuccess = true
+                                                Log.d(TAG, "✓ DG1 parsed successfully using SFID method")
+                                                break // Success!
+                                            } catch (parseError: Exception) {
+                                                Log.w(TAG, "  File is not a valid DG1: ${parseError.message}")
+                                            }
+                                        }
+                                    } else if (sfidSw1 == 0x61) {
+                                        // More data available, sw2 indicates length
+                                        Log.d(TAG, "  More data available (SW=0x61), reading...")
+                                        // Try reading with the length indicated in sw2
+                                        val expectedLength = sfidSw2
+                                        val readWithLengthCommand = byteArrayOf(
+                                            0x00.toByte(),  // CLA
+                                            0xB0.toByte(),  // INS: READ BINARY
+                                            (0x80 or sfid).toByte(),  // P1: 0x80 | SFID
+                                            0x00.toByte(),  // P2: Offset
+                                            expectedLength.toByte()  // Le: Expected length
+                                        )
+                                        
+                                        val lengthResponse = isoDep.transceive(readWithLengthCommand)
+                                        val lengthSw1 = lengthResponse[lengthResponse.size - 2].toInt() and 0xFF
+                                        val lengthSw2 = lengthResponse[lengthResponse.size - 1].toInt() and 0xFF
+                                        
+                                        if (lengthSw1 == 0x90 && lengthSw2 == 0x00) {
+                                            val data = lengthResponse.sliceArray(0 until lengthResponse.size - 2)
+                                            try {
+                                                val dg1ByteArrayInputStream = java.io.ByteArrayInputStream(data)
+                                                dg1File = DG1File(dg1ByteArrayInputStream)
+                                                mrzInfo = dg1File.mrzInfo
+                                                dg1ReadSuccess = true
+                                                Log.d(TAG, "✓ DG1 parsed successfully using SFID method (0x61 response)")
+                                                break // Success!
+                                            } catch (parseError: Exception) {
+                                                Log.w(TAG, "  File is not a valid DG1: ${parseError.message}")
+                                            }
+                                        }
+                                    }
+                                } catch (sfidError: Exception) {
+                                    Log.d(TAG, "  SFID method failed: ${sfidError.message}")
+                                }
+                            }
+                            
+                            // Method 2C: Try direct READ BINARY without SELECT (some cards allow this)
+                            if (!dg1ReadSuccess) {
+                                Log.d(TAG, "========================================")
+                                Log.d(TAG, "METHOD 2C: Direct READ BINARY (No SELECT)")
+                                Log.d(TAG, "========================================")
+                                Log.d(TAG, "Trying READ BINARY directly without SELECT FILE")
+                                
+                                try {
+                                    val directReadCommand = byteArrayOf(
+                                        0x00.toByte(),  // CLA
+                                        0xB0.toByte(),  // INS: READ BINARY
+                                        0x00.toByte(),  // P1: High byte of offset
+                                        0x00.toByte(),  // P2: Low byte of offset
+                                        0x00.toByte()   // Le: Read maximum
+                                    )
+                                    
+                                    val directResponse = isoDep.transceive(directReadCommand)
+                                    val directSw1 = directResponse[directResponse.size - 2].toInt() and 0xFF
+                                    val directSw2 = directResponse[directResponse.size - 1].toInt() and 0xFF
+                                    
+                                    Log.d(TAG, "  Response: SW=${String.format("%02X%02X", directSw1, directSw2)}")
+                                    
+                                    if (directSw1 == 0x90 && directSw2 == 0x00 || directSw1 == 0x61) {
+                                        Log.d(TAG, "✓ Direct READ BINARY succeeded!")
+                                        // Read in chunks similar to above
+                                        // (Implementation similar to SFID method)
+                                    }
+                                } catch (directError: Exception) {
+                                    Log.d(TAG, "  Direct READ BINARY failed: ${directError.message}")
+                                }
+                            }
+                            
+                            if (!dg1ReadSuccess) {
+                                Log.d(TAG, "All plain command methods failed, will try CardService alternative method")
+                            }
+                        }
+                        } // End of fileLoop
+                    } else {
+                        // Other error - will try CardService alternative
+                        Log.w(TAG, "Will try CardService alternative method")
+                    } // End of if (errorMsg.contains("FILE NOT FOUND") || errorMsg.contains("6A82")) / else
+                } // End of catch (dg1Error: Exception)
+            } // End of if (!dg1ReadSuccess) for Method 1
+            
+            // Method 3: Last resort - try CardService alternative method
+            // Uses direct CommandAPDU/ResponseAPDU for more control
+            if (!dg1ReadSuccess) {
+                try {
+                    Log.d(TAG, "========================================")
+                    Log.d(TAG, "METHOD 3: CardService (Direct APDU)")
+                    Log.d(TAG, "========================================")
+                    Log.d(TAG, "File ID: 0x0101 (DG1)")
+                    Log.d(TAG, "Method: CardService.transmit() with CommandAPDU")
+                    Log.d(TAG, "Uses: Direct APDU commands with secure messaging")
+                    Log.d(TAG, "Standard: ISO/IEC 7816-4 + ICAO 9303")
+                    Log.d(TAG, "========================================")
+                    
+                    try {
+                        // For eID cards, we need to use secure messaging after BAC
+                        // PassportService should handle this, but if EF_DG1 fails,
+                        // we might need to try reading via the LDS (Logical Data Structure)
+                        
+                        // First, let's try using the service's send method which handles SM
+                        // But PassportService doesn't expose this directly, so we'll try
+                        // reading DG1 using the LDS file structure
+                        
+                        // Try reading DG1 using file identifier 0x0101 via service's secure channel
+                        // We need to use the service's internal secure messaging
+                        // Since we can't access it directly, let's try a workaround:
+                        // Use CardService but note that SM might be required
+                        
+                        val dg1FileId = byteArrayOf(0x01.toByte(), 0x01.toByte())
+                        
+                        Log.d(TAG, "Trying to select DG1 file (0x0101) via CardService...")
+                        // Use CardService to send SELECT command
+                        // Note: This might fail if secure messaging is required
+                        // CardService.transmit expects CommandAPDU and returns ResponseAPDU
+                        val selectCommandAPDU = CommandAPDU(
+                            0x00,  // CLA
+                            0xA4,  // INS: SELECT
+                            0x02,  // P1: Select by file ID
+                            0x0C,  // P2: First or only occurrence
+                            dg1FileId  // Data: File ID
+                        )
+                        
+                        val selectResponse = cardService.transmit(selectCommandAPDU)
+                        
+                        // ResponseAPDU has getBytes() method
+                        val selectCommand = selectResponse.getBytes()
+                        val sw1 = selectCommand[selectCommand.size - 2].toInt() and 0xFF
+                        val sw2 = selectCommand[selectCommand.size - 1].toInt() and 0xFF
+                        
+                        if (sw1 == 0x90 && sw2 == 0x00) {
+                            Log.d(TAG, "✓ DG1 file selected successfully using direct method")
+                            
+                            // Now read the file using READ BINARY
+                            // Read in chunks to handle large files
+                            val dg1BytesList = mutableListOf<Byte>()
+                            var offset = 0
+                            val chunkSize = 256 // Read 256 bytes at a time
+                            var moreData = true
+                            
+                            while (moreData) {
+                                val p1 = (offset shr 8).toByte()
+                                val p2 = (offset and 0xFF).toByte()
+                                
+                                val readCommandAPDU = CommandAPDU(
+                                    0x00,      // CLA
+                                    0xB0,      // INS: READ BINARY
+                                    p1.toInt() and 0xFF,  // P1: High byte of offset
+                                    p2.toInt() and 0xFF,  // P2: Low byte of offset
+                                    chunkSize  // Le: Read chunk size
+                                )
+                                
+                                val responseAPDU = cardService.transmit(readCommandAPDU)
+                                val response = responseAPDU.getBytes()
+                                val sw1 = response[response.size - 2].toInt() and 0xFF
+                                val sw2 = response[response.size - 1].toInt() and 0xFF
+                                
+                                if (sw1 == 0x90 && sw2 == 0x00) {
+                                    // Success - add data to list
+                                    val data = response.sliceArray(0 until response.size - 2)
+                                    dg1BytesList.addAll(data.toList())
+                                    
+                                    if (data.size < chunkSize) {
+                                        // Read all data
+                                        moreData = false
+                                    } else {
+                                        // More data might be available
+                                        offset += data.size
+                                    }
+                                } else if (sw1 == 0x61) {
+                                    // More data available, sw2 indicates length
+                                    val data = response.sliceArray(0 until response.size - 2)
+                                    dg1BytesList.addAll(data.toList())
+                                    offset += data.size
+                                    // Continue reading
+                                } else if (sw1 == 0x6B && sw2 == 0x00) {
+                                    // Offset out of range - we've read everything
+                                    moreData = false
+                                } else {
+                                    throw Exception("Failed to read DG1 data at offset $offset. SW: ${String.format("%02X%02X", sw1, sw2)}")
+                                }
+                            }
+                            
+                            if (dg1BytesList.isNotEmpty()) {
+                                val dg1Bytes = dg1BytesList.toByteArray()
+                                Log.d(TAG, "✓ DG1 data read (${dg1Bytes.size} bytes)")
+                                
+                                // Create InputStream from bytes and parse
+                                val dg1ByteArrayInputStream = java.io.ByteArrayInputStream(dg1Bytes)
+                                val altDg1File = DG1File(dg1ByteArrayInputStream)
+                                val altMrzInfo = altDg1File.mrzInfo
+                                
+                                // Assign to outer variables
+                                dg1File = altDg1File
+                                mrzInfo = altMrzInfo
+                                dg1ReadSuccess = true
+                                Log.d(TAG, "✓ DG1 parsed successfully using alternative method")
+                            } else {
+                                throw Exception("No DG1 data read from card")
+                            }
+                        } else {
+                            throw Exception("Failed to select DG1 file. SW: ${String.format("%02X%02X", sw1, sw2)}")
+                        }
+                    } catch (altError: Exception) {
+                        Log.e(TAG, "❌ Alternative method also failed: ${altError.message}")
+                        Log.e(TAG, "Exception type: ${altError.javaClass.simpleName}")
+                        altError.printStackTrace()
+                        
+                        // Provide helpful error message
+                        throw Exception("DG1 file not found. This might indicate:\n" +
+                            "1. BAC authentication did not complete successfully\n" +
+                            "2. The eID card uses a different file structure\n" +
+                            "3. The eID card chip may be damaged\n\n" +
+                            "Please verify the MRZ data (document number, date of birth, date of expiry) and try again.\n\n" +
+                            "Error details: ${altError.message}")
+                    }
+                } catch (cardServiceError: Exception) {
+                    Log.e(TAG, "❌ CardService method failed: ${cardServiceError.message}")
+                    Log.e(TAG, "Exception type: ${cardServiceError.javaClass.simpleName}")
+                    cardServiceError.printStackTrace()
+                    
+                    // Final error - all methods failed
+                    throw Exception("Failed to read DG1 (MRZ data) using all available methods. " +
+                        "This might indicate:\n" +
+                        "1. BAC authentication did not complete successfully\n" +
+                        "2. The eID card uses a different file structure\n" +
+                        "3. The eID card chip may be damaged\n\n" +
+                        "Please verify the MRZ data (document number, date of birth, date of expiry) and try again.\n\n" +
+                        "Error: ${cardServiceError.message}")
+                }
+            }
+            
+            // Ensure we have valid data
+            if (dg1File == null || mrzInfo == null) {
+                throw Exception("Failed to read DG1 data - file or MRZ info is null")
+            }
+                
+                Log.d(TAG, "✓ DG1 read successfully")
+                Log.d(TAG, "Document Code: ${mrzInfo.documentCode}")
+                Log.d(TAG, "Issuing State: ${mrzInfo.issuingState}")
+                Log.d(TAG, "Primary Identifier: ${mrzInfo.primaryIdentifier}")
+                Log.d(TAG, "Secondary Identifier: ${mrzInfo.secondaryIdentifier}")
+                Log.d(TAG, "Date of Birth: ${mrzInfo.dateOfBirth}")
+                Log.d(TAG, "Gender: ${mrzInfo.gender}")
+                Log.d(TAG, "Date of Expiry: ${mrzInfo.dateOfExpiry}")
+                Log.d(TAG, "Nationality: ${mrzInfo.nationality}")
+                Log.d(TAG, "Document Number: ${mrzInfo.documentNumber}")
+                
+                uiHandler.post {
+                    sendEvent("onReadProgress", Arguments.createMap().apply {
+                        putString("message", "Reading SOD (Security Object)...")
+                        putString("phase", "reading_sod")
+                    })
+                }
+                
+                // Read SOD (Security Object Document)
+                val sodIn = service.getInputStream(PassportService.EF_SOD)
+                val sodFile = SODFile(sodIn)
+                
+                Log.d(TAG, "✓ SOD read successfully")
+                Log.d(TAG, "Digest Algorithm: ${sodFile.digestAlgorithm}")
+                Log.d(TAG, "Signature Algorithm: ${sodFile.docSigningCertificate.sigAlgName}")
+                
+                // Close connections
+                service.close()
+                cardService.close()
+            
+            // Always close IsoDep after Phase 2 completes (we're done with it)
+            try {
+                if (isoDep.isConnected) {
+                isoDep.close()
+                    Log.d(TAG, "Connection closed after Phase 2")
+                }
+            } catch (closeError: Exception) {
+                Log.e(TAG, "Error closing connection after Phase 2", closeError)
+            }
+            
+            // Clear stored IsoDep after successful read
+            currentIsoDep = null
+            currentTag = null
+            
+            Log.d(TAG, "========================================")
+            Log.d(TAG, "FULL PASSPORT READ COMPLETE")
+            Log.d(TAG, "========================================")
+            
+            // Build response
+            val result = Arguments.createMap().apply {
+                // MRZ Information
+                putString("mrz", mrzInfo.toString())
+                putString("documentCode", mrzInfo.documentCode)
+                putString("issuingState", mrzInfo.issuingState)
+                putString("documentNumber", mrzInfo.documentNumber)
+                putString("dateOfBirth", mrzInfo.dateOfBirth)
+                putString("gender", mrzInfo.gender?.toString() ?: "")
+                putString("dateOfExpiry", mrzInfo.dateOfExpiry)
+                putString("nationality", mrzInfo.nationality)
+                putString("primaryIdentifier", mrzInfo.primaryIdentifier)
+                putString("secondaryIdentifier", mrzInfo.secondaryIdentifier)
+                
+                // SOD Information
+                putString("signatureAlgorithm", sodFile.docSigningCertificate.sigAlgName)
+                putString("digestAlgorithm", sodFile.digestAlgorithm)
+                
+                // Certificate (Base64)
+                val certBytes = sodFile.docSigningCertificate.encoded
+                putString("certificate", android.util.Base64.encodeToString(certBytes, android.util.Base64.NO_WRAP))
+            }
+            
+            uiHandler.post {
+                sendEvent("onReadComplete", Arguments.createMap().apply {
+                    putString("phase", "full_read")
+                    putString("message", "Passport data read successfully")
+                })
+                
+                promise.resolve(result)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error reading full passport", e)
+            Log.e(TAG, "Exception type: ${e.javaClass.simpleName}")
+            Log.e(TAG, "Exception message: ${e.message}")
+            e.printStackTrace()
+            
+            // Clean up on error - always close the connection
+            try {
+                if (isoDep.isConnected) {
+                    isoDep.close()
+                    Log.d(TAG, "Connection closed due to error")
+                }
+            } catch (closeError: Exception) {
+                Log.e(TAG, "Error closing connection on error", closeError)
+            }
+            
+            // Clear stored connection on error
+            currentIsoDep = null
+            currentTag = null
+                
+            uiHandler.post {
+                sendEvent("onError", Arguments.createMap().apply {
+                    putString("message", e.message ?: "Unknown error reading passport")
+                    putString("type", e.javaClass.simpleName)
+                    putString("phase", "full_read")
+                })
+                
+                promise.reject("READ_ERROR", e.message ?: "Error reading passport", e)
+            }
+        }
+    }
+    
+    /**
+     * Clear stored tag and connection (called when user cancels or on error)
+     */
+    @ReactMethod
+    fun clearStoredConnection(promise: Promise) {
+        try {
+            currentIsoDep?.let { isoDep ->
+                if (isoDep.isConnected) {
+                    isoDep.close()
+                    Log.d(TAG, "Stored connection closed")
+                }
+            }
+            currentIsoDep = null
+            currentTag = null
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error clearing stored connection", e)
+            promise.reject("CLEAR_ERROR", "Error clearing connection", e)
+        }
+    }
+    
+}

@@ -11,6 +11,8 @@ import {
   TouchableOpacity,
   View
 } from "react-native";
+import { parseMrz } from "../../utils/mrz";
+import { hasStoredMRZ, retrieveMRZ, storeMRZ } from "../../utils/mrz-storage";
 
 const { PassportReader } = NativeModules;
 
@@ -43,56 +45,65 @@ interface NFCEvent {
   sw2?: number;
 }
 
-// MRZ data from nfc.tsx
-const MRZ_LINES = [
+// ID Card MRZ data (TD1 format - 3 lines)
+const MRZ_ID_CARD_LINES = [
   "I<ECU0387141860<<<<<1005025570",
   "0107046M3210053ECU<SI<<<<<<<<9",
   "PADILLA<LAGUNA<<ALEX<ROLANDO<<"
 ];
 
-// Extract data from MRZ
-// Line 1: Document number is at position 5-14 (038714186)
-// Line 2: DOB at position 0-5 (010704), DOE at position 8-13 (321005)
-const extractMRZData = () => {
-  const line1 = MRZ_LINES[0];
-  const line2 = MRZ_LINES[1];
+// Passport MRZ data (TD3 format - 2 lines)
+const MRZ_PASSPORT_LINES = [
+  "P<ECUPADILLA<LAGUNA<<ALEX<ROLANDO<<<<<<<<<<<",
+  "B0064132<9ECU0107046M34042961005025570<<<<14"
+];
+
+/**
+ * Validate and extract MRZ data using the unified parser
+ * Supports both TD1 (ID Card) and TD3 (Passport) formats
+ */
+const validateAndExtractMRZ = (mrzLines: string[], documentType: 'id_card' | 'passport') => {
+  const mrzCode = mrzLines.join('\n');
+  console.log(`🔍 Parsing ${documentType} MRZ:`, mrzLines);
+  const parsed = parseMrz(mrzCode);
   
-  // Document number: characters 5-13 from line 1 (9 characters, excluding check digit at position 14)
-  const docNumber = line1.substring(5, 14).trim();
+  if (!parsed) {
+    console.error(`❌ Failed to parse ${documentType} MRZ`);
+    console.error('MRZ Lines:', mrzLines);
+    console.error('MRZ Code:', mrzCode);
+    return null;
+  }
   
-  // Date of birth: YYMMDD from line 2, convert to YYYY-MM-DD
-  const dobYY = line2.substring(0, 2);
-  const dobMM = line2.substring(2, 4);
-  const dobDD = line2.substring(4, 6);
-  const dobYear = parseInt(dobYY) < 50 ? `20${dobYY}` : `19${dobYY}`;
-  const dateOfBirth = `${dobYear}-${dobMM}-${dobDD}`;
+  console.log(`✅ Successfully parsed ${documentType} MRZ:`, {
+    documentNumber: parsed.documentNumber,
+    dateOfBirth: parsed.dateOfBirth,
+    expiryDate: parsed.expiryDate,
+  });
   
-  // Date of expiry: YYMMDD from line 2, convert to YYYY-MM-DD
-  const doeYY = line2.substring(8, 10);
-  const doeMM = line2.substring(10, 12);
-  const doeDD = line2.substring(12, 14);
-  const doeYear = parseInt(doeYY) < 50 ? `20${doeYY}` : `19${doeYY}`;
-  const dateOfExpiry = `${doeYear}-${doeMM}-${doeDD}`;
+  // Convert YYMMDD to YYYY-MM-DD for display
+  const convertDate = (yyMMdd: string): string => {
+    if (yyMMdd.length !== 6) return '';
+    const yy = yyMMdd.substring(0, 2);
+    const mm = yyMMdd.substring(2, 4);
+    const dd = yyMMdd.substring(4, 6);
+    const year = parseInt(yy) < 50 ? `20${yy}` : `19${yy}`;
+    return `${year}-${mm}-${dd}`;
+  };
   
   return {
-    documentNumber: docNumber,
-    dateOfBirth,
-    dateOfExpiry
+    documentNumber: parsed.documentNumber,
+    dateOfBirth: convertDate(parsed.dateOfBirth),
+    dateOfExpiry: convertDate(parsed.expiryDate),
+    dateOfBirthMRZ: parsed.dateOfBirth, // Keep YYMMDD format for BAC
+    dateOfExpiryMRZ: parsed.expiryDate, // Keep YYMMDD format for BAC
+    documentType: parsed.documentType,
+    countryCode: parsed.countryCode,
+    nationality: parsed.nationality,
+    fullName: parsed.surname && parsed.givenNames 
+      ? `${parsed.surname} ${parsed.givenNames}`.trim()
+      : undefined,
   };
 };
-
-const MRZ_DATA = extractMRZData();
-const DEFAULT_PASSPORT_NUMBER = MRZ_DATA.documentNumber;
-const DEFAULT_DATE_OF_BIRTH = MRZ_DATA.dateOfBirth;
-const DEFAULT_DATE_OF_EXPIRY = MRZ_DATA.dateOfExpiry;
-
-// Log extracted MRZ data for debugging
-console.log("========================================");
-console.log("MRZ Data Extracted:");
-console.log("Document Number:", DEFAULT_PASSPORT_NUMBER);
-console.log("Date of Birth:", DEFAULT_DATE_OF_BIRTH);
-console.log("Date of Expiry:", DEFAULT_DATE_OF_EXPIRY);
-console.log("========================================");
 
 const PassportReaderScreen = () => {
   const [isNFCSupported, setIsNFCSupported] = useState<boolean>(false);
@@ -105,6 +116,16 @@ const PassportReaderScreen = () => {
   const [isReadingFull, setIsReadingFull] = useState<boolean>(false);
   const [passportData, setPassportData] = useState<any>(null);
   const [readProgress, setReadProgress] = useState<string>("");
+  
+  // Document type and MRZ data state
+  const [documentType, setDocumentType] = useState<'id_card' | 'passport'>('passport');
+  const [mrzData, setMrzData] = useState<{
+    documentNumber: string;
+    dateOfBirth: string;
+    dateOfExpiry: string;
+    dateOfBirthMRZ: string;
+    dateOfExpiryMRZ: string;
+  } | null>(null);
 
   // Add log helper
   const addLog = useCallback((message: string) => {
@@ -276,6 +297,61 @@ const PassportReaderScreen = () => {
     };
   }, [addLog]);
 
+  // Load MRZ data for the selected document type
+  const loadMRZData = useCallback(async (type: 'id_card' | 'passport') => {
+    try {
+      const storedLines = await retrieveMRZ(type);
+      const mrzLines = storedLines || (type === 'id_card' ? MRZ_ID_CARD_LINES : MRZ_PASSPORT_LINES);
+      
+      const extracted = validateAndExtractMRZ(mrzLines, type);
+      if (extracted) {
+        setMrzData({
+          documentNumber: extracted.documentNumber,
+          dateOfBirth: extracted.dateOfBirth,
+          dateOfExpiry: extracted.dateOfExpiry,
+          dateOfBirthMRZ: extracted.dateOfBirthMRZ,
+          dateOfExpiryMRZ: extracted.dateOfExpiryMRZ,
+        });
+        addLog(`✅ Loaded ${type} MRZ data`);
+        console.log(`Loaded ${type} MRZ:`, extracted);
+      } else {
+        addLog(`❌ Failed to validate ${type} MRZ`);
+      }
+    } catch (error) {
+      console.error(`Error loading ${type} MRZ:`, error);
+      addLog(`❌ Error loading ${type} MRZ`);
+    }
+  }, [addLog]);
+  
+  // Initialize MRZ data and store securely
+  useEffect(() => {
+    const initializeMRZ = async () => {
+      try {
+        // Check if we have stored MRZ data
+        const hasStoredIdCard = await hasStoredMRZ('id_card');
+        const hasStoredPassport = await hasStoredMRZ('passport');
+        
+        // Store default MRZ codes if not already stored
+        if (!hasStoredIdCard) {
+          await storeMRZ(MRZ_ID_CARD_LINES, 'id_card');
+          addLog("✅ ID Card MRZ stored securely");
+        }
+        if (!hasStoredPassport) {
+          await storeMRZ(MRZ_PASSPORT_LINES, 'passport');
+          addLog("✅ Passport MRZ stored securely");
+        }
+        
+        // Load MRZ data for current document type
+        await loadMRZData(documentType);
+      } catch (error) {
+        console.error("Error initializing MRZ:", error);
+        addLog(`❌ Error initializing MRZ: ${error}`);
+      }
+    };
+    
+    initializeMRZ();
+  }, [documentType, addLog, loadMRZData]);
+
   useEffect(() => {
     console.log("========================================");
     console.log("🚀 Component mounted / useEffect triggered");
@@ -349,20 +425,25 @@ const PassportReaderScreen = () => {
   };
 
   const readFullPassport = async () => {
+    if (!mrzData) {
+      Alert.alert("Error", "MRZ data not loaded. Please wait for initialization.");
+      return;
+    }
+    
     try {
       setIsReadingFull(true);
-      setReadProgress("Starting full passport read...");
+      setReadProgress(`Starting full ${documentType} read...`);
       addLog("========================================");
-      addLog("Starting Full Passport Read...");
-      addLog(`Passport Number: ${DEFAULT_PASSPORT_NUMBER}`);
-      addLog(`Date of Birth: ${DEFAULT_DATE_OF_BIRTH}`);
-      addLog(`Date of Expiry: ${DEFAULT_DATE_OF_EXPIRY}`);
+      addLog(`Starting Full ${documentType === 'id_card' ? 'ID Card' : 'Passport'} Read...`);
+      addLog(`Document Number: ${mrzData.documentNumber}`);
+      addLog(`Date of Birth: ${mrzData.dateOfBirth} (${mrzData.dateOfBirthMRZ} for BAC)`);
+      addLog(`Date of Expiry: ${mrzData.dateOfExpiry} (${mrzData.dateOfExpiryMRZ} for BAC)`);
       addLog("========================================");
 
       const result = await PassportReader.readFullPassport(
-        DEFAULT_PASSPORT_NUMBER,
-        DEFAULT_DATE_OF_BIRTH,
-        DEFAULT_DATE_OF_EXPIRY
+        mrzData.documentNumber,
+        mrzData.dateOfBirth,
+        mrzData.dateOfExpiry
       );
 
       console.log("Full passport data received:", result);
@@ -402,8 +483,54 @@ const PassportReaderScreen = () => {
     >
       {/* Header */}
       <View style={styles.header}>
-        <Text style={styles.title}>NFC Passport Reader</Text>
+        <Text style={styles.title}>NFC Document Reader</Text>
         <Text style={styles.subtitle}>Phase 1: Raw Data | Phase 2: Full Read</Text>
+      </View>
+
+      {/* Document Type Selector */}
+      <View style={styles.documentTypeContainer}>
+        <Text style={styles.documentTypeLabel}>Document Type:</Text>
+        <View style={styles.documentTypeButtons}>
+          <TouchableOpacity
+            style={[
+              styles.documentTypeButton,
+              documentType === 'id_card' && styles.documentTypeButtonActive
+            ]}
+            onPress={() => {
+              setDocumentType('id_card');
+              loadMRZData('id_card');
+            }}
+          >
+            <Text style={[
+              styles.documentTypeButtonText,
+              documentType === 'id_card' && styles.documentTypeButtonTextActive
+            ]}>
+              ID Card
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[
+              styles.documentTypeButton,
+              documentType === 'passport' && styles.documentTypeButtonActive
+            ]}
+            onPress={() => {
+              setDocumentType('passport');
+              loadMRZData('passport');
+            }}
+          >
+            <Text style={[
+              styles.documentTypeButtonText,
+              documentType === 'passport' && styles.documentTypeButtonTextActive
+            ]}>
+              Passport
+            </Text>
+          </TouchableOpacity>
+        </View>
+        {mrzData && (
+          <Text style={styles.mrzInfo}>
+            Using: {mrzData.documentNumber} | {mrzData.dateOfBirth} | {mrzData.dateOfExpiry}
+          </Text>
+        )}
       </View>
 
       {/* Status Cards */}
@@ -548,9 +675,16 @@ const PassportReaderScreen = () => {
             </Text>
           </TouchableOpacity>
           
-          <Text style={styles.fullReadHint}>
-            Using: {DEFAULT_PASSPORT_NUMBER} | {DEFAULT_DATE_OF_BIRTH} | {DEFAULT_DATE_OF_EXPIRY}
-          </Text>
+          {mrzData && (
+            <>
+              <Text style={styles.fullReadHint}>
+                Using {documentType === 'id_card' ? 'ID Card' : 'Passport'} MRZ Data:
+              </Text>
+              <Text style={styles.fullReadHint}>
+                {mrzData.documentNumber} | {mrzData.dateOfBirth} | {mrzData.dateOfExpiry}
+              </Text>
+            </>
+          )}
         </View>
       )}
 
@@ -970,6 +1104,55 @@ const styles = StyleSheet.create({
     textAlign: "center",
     marginTop: 8,
     fontStyle: "italic",
+  },
+  documentTypeContainer: {
+    backgroundColor: "#FFF",
+    padding: 16,
+    borderRadius: 8,
+    marginBottom: 16,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  documentTypeLabel: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#333",
+    marginBottom: 8,
+  },
+  documentTypeButtons: {
+    flexDirection: "row",
+    gap: 8,
+    marginBottom: 8,
+  },
+  documentTypeButton: {
+    flex: 1,
+    padding: 12,
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: "#DDD",
+    backgroundColor: "#F5F5F5",
+    alignItems: "center",
+  },
+  documentTypeButtonActive: {
+    borderColor: "#007AFF",
+    backgroundColor: "#E3F2FD",
+  },
+  documentTypeButtonText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#666",
+  },
+  documentTypeButtonTextActive: {
+    color: "#007AFF",
+  },
+  mrzInfo: {
+    fontSize: 11,
+    color: "#666",
+    marginTop: 8,
+    fontFamily: Platform.OS === "ios" ? "Courier" : "monospace",
   },
 });
 

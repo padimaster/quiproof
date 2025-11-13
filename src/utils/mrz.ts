@@ -197,22 +197,25 @@ export function parseMrz(mrzCode: string): MrzData | null {
 
     } else if (isTd3) {
       // TD3 Format (Passport)
-      // Line 2: Document number (9) + Check + Nationality (3) + DOB (6) + Check + Sex (1) + Expiry (6) + Check
+      // Line 2: Document number (9) + Check (1) + Nationality (3) + DOB (6) + Check (1) + Sex (1) + Expiry (6) + Check (1)
+      // Example: B0064132<9ECU0107046M3404296...
+      //          0123456789012345678901234567890
+      //          Doc(9) + C(1) + Nat(3) = 13, DOB(6) = 13-18, C(1) = 19, Sex(1) = 20, Expiry(6) = 21-26
       const line2 = lines[1].replace(/\s/g, '');
 
-      // Document number: first 9 chars
+      // Document number: first 9 chars (can contain letters for passports)
       if (line2.length >= 9) {
         documentNumber = line2.substring(0, 9);
       }
 
-      // DOB: after nationality (3 chars) = position 13-18
+      // DOB: after Document(9) + Check(1) + Nationality(3) = position 13-18
       if (line2.length >= 19) {
         dateOfBirth = line2.substring(13, 19);
       }
 
-      // Expiry: after sex (1 char) = position 20-25
-      if (line2.length >= 26) {
-        expiryDate = line2.substring(20, 26);
+      // Expiry: after Document(9) + Check(1) + Nationality(3) + DOB(6) + Check(1) + Sex(1) = position 21-26
+      if (line2.length >= 27) {
+        expiryDate = line2.substring(21, 27);
       }
     } else {
       // Try generic parsing for other formats
@@ -250,16 +253,17 @@ export function parseMrz(mrzCode: string): MrzData | null {
     }
 
     // Ensure document number is exactly 9 chars (padded with '<')
-    // Remove any letters or invalid characters, keep only digits and '<' padding
-    let cleanDocNum = documentNumber.replace(/[^0-9<]/g, '');
-    // Extract digits first, then pad
-    const digits = cleanDocNum.replace(/</g, '');
-    if (digits.length > 9) {
-      cleanDocNum = digits.substring(0, 9);
-    } else {
-      cleanDocNum = digits;
+    // For TD3 (passport), document numbers can contain letters (e.g., "B0064132<")
+    // For TD1 (ID card), document numbers are typically numeric
+    // Keep alphanumeric characters and '<' padding, remove other invalid characters
+    let cleanDocNum = documentNumber.replace(/[^A-Z0-9<]/g, '');
+    // If shorter than 9, pad with '<' to make it 9 chars for BAC
+    if (cleanDocNum.length < 9) {
+      cleanDocNum = cleanDocNum.padEnd(9, '<');
+    } else if (cleanDocNum.length > 9) {
+      cleanDocNum = cleanDocNum.substring(0, 9);
     }
-    documentNumber = cleanDocNum.padEnd(9, '<').substring(0, 9);
+    documentNumber = cleanDocNum;
 
     // Validate dates are 6 digits
     if (!/^\d{6}$/.test(dateOfBirth) || !/^\d{6}$/.test(expiryDate)) {
