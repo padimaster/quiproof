@@ -94,6 +94,7 @@ enum class ReadPhase {
     READING_DG2,
     READING_DG11,
     READING_DG12,
+    READING_DG14,
     READING_SOD,
     PASSIVE_AUTH,
     COMPLETE

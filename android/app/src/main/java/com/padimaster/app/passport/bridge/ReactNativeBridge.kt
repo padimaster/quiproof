@@ -141,6 +141,41 @@ class ReactNativeBridge(
                 putNull("dg12")
             }
             
+            // DG14 data (Security Options) - if available
+            if (data.dg14 != null) {
+                putMap("dg14", Arguments.createMap().apply {
+                    putBoolean("paceSupported", data.dg14.paceSupported)
+                    if (data.dg14.paceInfo != null) putString("paceInfo", data.dg14.paceInfo) else putNull("paceInfo")
+                    putBoolean("chipAuthenticationSupported", data.dg14.chipAuthenticationSupported)
+                    if (data.dg14.chipAuthenticationInfo != null) putString("chipAuthenticationInfo", data.dg14.chipAuthenticationInfo) else putNull("chipAuthenticationInfo")
+                    putBoolean("activeAuthenticationSupported", data.dg14.activeAuthenticationSupported)
+                    if (data.dg14.activeAuthenticationInfo != null) putString("activeAuthenticationInfo", data.dg14.activeAuthenticationInfo) else putNull("activeAuthenticationInfo")
+                    putBoolean("terminalAuthenticationSupported", data.dg14.terminalAuthenticationSupported)
+                    if (data.dg14.terminalAuthenticationInfo != null) putString("terminalAuthenticationInfo", data.dg14.terminalAuthenticationInfo) else putNull("terminalAuthenticationInfo")
+                    if (data.dg14.supportedProtocols.isNotEmpty()) {
+                        putArray("supportedProtocols", Arguments.createArray().apply {
+                            data.dg14.supportedProtocols.forEach { protocol ->
+                                pushString(protocol)
+                            }
+                        })
+                    } else {
+                        putArray("supportedProtocols", Arguments.createArray())
+                    }
+                    if (data.dg14.securityOptions.isNotEmpty()) {
+                        putMap("securityOptions", Arguments.createMap().apply {
+                            data.dg14.securityOptions.forEach { (key, value) ->
+                                putString(key, value)
+                            }
+                        })
+                    } else {
+                        putMap("securityOptions", Arguments.createMap())
+                    }
+                    if (data.dg14.rawData != null) putString("rawData", data.dg14.rawData) else putNull("rawData")
+                })
+            } else {
+                putNull("dg14")
+            }
+            
             // Passive authentication results (if available)
             if (data.passiveAuth != null) {
                 putMap("passiveAuth", Arguments.createMap().apply {
@@ -186,6 +221,23 @@ class ReactNativeBridge(
                         putString("dg12HashExpected", data.passiveAuth.dg12HashExpected)
                     } else {
                         putNull("dg12HashExpected")
+                    }
+                    
+                    // DG14 hash verification (done in Kotlin, sent to frontend for transparency)
+                    if (data.passiveAuth.dg14HashValid != null) {
+                        putBoolean("dg14HashValid", data.passiveAuth.dg14HashValid)
+                    } else {
+                        putNull("dg14HashValid")
+                    }
+                    if (data.passiveAuth.dg14HashCalculated != null) {
+                        putString("dg14HashCalculated", data.passiveAuth.dg14HashCalculated)
+                    } else {
+                        putNull("dg14HashCalculated")
+                    }
+                    if (data.passiveAuth.dg14HashExpected != null) {
+                        putString("dg14HashExpected", data.passiveAuth.dg14HashExpected)
+                    } else {
+                        putNull("dg14HashExpected")
                     }
                     
                     if (data.passiveAuth.errors.isNotEmpty()) {

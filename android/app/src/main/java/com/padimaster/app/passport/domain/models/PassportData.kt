@@ -10,6 +10,7 @@ data class PassportData(
     val photo: PhotoData? = null,
     val dg11: DG11Data? = null, // Additional Personal Details
     val dg12: DG12Data? = null, // Additional Document Details
+    val dg14: DG14Data? = null, // Security Options
     val passiveAuth: PassiveAuthResult? = null
 )
 
@@ -70,6 +71,20 @@ data class DG12Data(
     val rawData: String? = null // Raw DG12 data for debugging
 )
 
+data class DG14Data(
+    val paceSupported: Boolean = false, // Password Authenticated Connection Establishment
+    val paceInfo: String? = null, // PACE protocol information
+    val chipAuthenticationSupported: Boolean = false,
+    val chipAuthenticationInfo: String? = null,
+    val activeAuthenticationSupported: Boolean = false,
+    val activeAuthenticationInfo: String? = null,
+    val terminalAuthenticationSupported: Boolean = false,
+    val terminalAuthenticationInfo: String? = null,
+    val supportedProtocols: List<String> = emptyList(), // List of supported security protocols
+    val securityOptions: Map<String, String> = emptyMap(), // Additional security options
+    val rawData: String? = null // Raw DG14 data for debugging
+)
+
 data class PassiveAuthResult(
     val success: Boolean,
     val dataGroupHashesValid: Boolean,
@@ -83,7 +98,11 @@ data class PassiveAuthResult(
     // DG12 hash verification (done in Kotlin, sent to frontend for transparency)
     val dg12HashValid: Boolean? = null, // null = DG12 not present, true/false = valid/invalid
     val dg12HashCalculated: String? = null, // Base64 encoded calculated hash
-    val dg12HashExpected: String? = null // Base64 encoded expected hash from SOD
+    val dg12HashExpected: String? = null, // Base64 encoded expected hash from SOD
+    // DG14 hash verification (done in Kotlin, sent to frontend for transparency)
+    val dg14HashValid: Boolean? = null, // null = DG14 not present, true/false = valid/invalid
+    val dg14HashCalculated: String? = null, // Base64 encoded calculated hash
+    val dg14HashExpected: String? = null // Base64 encoded expected hash from SOD
 )
 
 data class BacCredentials(

@@ -510,6 +510,26 @@ const PassportReaderScreen = () => {
       addLog("📊 DATA GROUPS SUMMARY");
       addLog("========================================");
       addLog("");
+      addLog("📝 About Hash Verification:");
+      addLog("  Hash verification is part of Passive Authentication (PA), a security");
+      addLog("  mechanism that ensures passport data integrity and authenticity.");
+      addLog("");
+      addLog("  How it works:");
+      addLog("  1. The issuing authority calculates a hash (SHA-256 digest) of each");
+      addLog("     data group (DG1, DG2, DG11, DG12, DG14) when the passport is issued.");
+      addLog("  2. These hashes are stored in the SOD (Security Object Document) and");
+      addLog("     digitally signed by the issuing authority's certificate.");
+      addLog("  3. When reading the passport, we:");
+      addLog("     • Calculate the hash of each data group we read");
+      addLog("     • Compare it with the expected hash from the SOD");
+      addLog("     • If they match: ✓ Data is authentic and unmodified");
+      addLog("     • If they differ: ✗ Data may have been tampered with");
+      addLog("");
+      addLog("  Note: DG11, DG12, and DG14 are optional data groups. A hash mismatch");
+      addLog("  for these groups doesn't fail overall authentication, but indicates");
+      addLog("  potential data integrity issues.");
+      addLog("");
+      
       
       // DG1 (MRZ)
       addLog("DG1 (Machine Readable Zone):");
@@ -558,7 +578,15 @@ const PassportReaderScreen = () => {
           addLog(`  Other Names: N/A`);
         }
         if (result.passiveAuth?.dg11HashValid !== undefined) {
-          addLog(`  Hash Verification: ${result.passiveAuth.dg11HashValid ? "✓ Valid" : "✗ Invalid"}`);
+          const hashStatus = result.passiveAuth.dg11HashValid ? "✓ Valid" : "✗ Invalid";
+          addLog(`  Hash Verification: ${hashStatus}`);
+          if (result.passiveAuth.dg11HashCalculated && result.passiveAuth.dg11HashExpected) {
+            addLog(`    • Calculated Hash: ${result.passiveAuth.dg11HashCalculated.substring(0, 20)}...`);
+            addLog(`    • Expected Hash:  ${result.passiveAuth.dg11HashExpected.substring(0, 20)}...`);
+            addLog(`    • Explanation: ${result.passiveAuth.dg11HashValid 
+              ? "Hash matches! DG11 data is authentic and unmodified." 
+              : "Hash mismatch! DG11 data may have been tampered with or corrupted."}`);
+          }
         }
         addLog(`  Status: ✓ Present`);
       } else {
@@ -583,7 +611,57 @@ const PassportReaderScreen = () => {
         addLog(`  Image of Front: ${result.dg12.imageOfFront ? "✓ Present" : "N/A"}`);
         addLog(`  Image of Rear: ${result.dg12.imageOfRear ? "✓ Present" : "N/A"}`);
         if (result.passiveAuth?.dg12HashValid !== undefined) {
-          addLog(`  Hash Verification: ${result.passiveAuth.dg12HashValid ? "✓ Valid" : "✗ Invalid"}`);
+          const hashStatus = result.passiveAuth.dg12HashValid ? "✓ Valid" : "✗ Invalid";
+          addLog(`  Hash Verification: ${hashStatus}`);
+          if (result.passiveAuth.dg12HashCalculated && result.passiveAuth.dg12HashExpected) {
+            addLog(`    • Calculated Hash: ${result.passiveAuth.dg12HashCalculated.substring(0, 20)}...`);
+            addLog(`    • Expected Hash:  ${result.passiveAuth.dg12HashExpected.substring(0, 20)}...`);
+            addLog(`    • Explanation: ${result.passiveAuth.dg12HashValid 
+              ? "Hash matches! DG12 data is authentic and unmodified." 
+              : "Hash mismatch! DG12 data may have been tampered with or corrupted."}`);
+          }
+        }
+        addLog(`  Status: ✓ Present`);
+      } else {
+        addLog(`  Status: ✗ Not available`);
+      }
+      addLog("");
+      
+      // DG14 (Security Options)
+      addLog("DG14 (Security Options):");
+      addLog("-----");
+      if (result.dg14) {
+        addLog(`  PACE Supported: ${result.dg14.paceSupported ? "✓ Yes" : "✗ No"}`);
+        if (result.dg14.paceInfo) {
+          addLog(`  PACE Info: ${result.dg14.paceInfo}`);
+        }
+        addLog(`  Chip Authentication Supported: ${result.dg14.chipAuthenticationSupported ? "✓ Yes" : "✗ No"}`);
+        if (result.dg14.chipAuthenticationInfo) {
+          addLog(`  Chip Authentication Info: ${result.dg14.chipAuthenticationInfo}`);
+        }
+        addLog(`  Active Authentication Supported: ${result.dg14.activeAuthenticationSupported ? "✓ Yes" : "✗ No"}`);
+        if (result.dg14.activeAuthenticationInfo) {
+          addLog(`  Active Authentication Info: ${result.dg14.activeAuthenticationInfo}`);
+        }
+        addLog(`  Terminal Authentication Supported: ${result.dg14.terminalAuthenticationSupported ? "✓ Yes" : "✗ No"}`);
+        if (result.dg14.terminalAuthenticationInfo) {
+          addLog(`  Terminal Authentication Info: ${result.dg14.terminalAuthenticationInfo}`);
+        }
+        if (result.dg14.supportedProtocols && result.dg14.supportedProtocols.length > 0) {
+          addLog(`  Supported Protocols: ${result.dg14.supportedProtocols.join(", ")}`);
+        } else {
+          addLog(`  Supported Protocols: N/A`);
+        }
+        if (result.passiveAuth?.dg14HashValid !== undefined) {
+          const hashStatus = result.passiveAuth.dg14HashValid ? "✓ Valid" : "✗ Invalid";
+          addLog(`  Hash Verification: ${hashStatus}`);
+          if (result.passiveAuth.dg14HashCalculated && result.passiveAuth.dg14HashExpected) {
+            addLog(`    • Calculated Hash: ${result.passiveAuth.dg14HashCalculated.substring(0, 20)}...`);
+            addLog(`    • Expected Hash:  ${result.passiveAuth.dg14HashExpected.substring(0, 20)}...`);
+            addLog(`    • Explanation: ${result.passiveAuth.dg14HashValid 
+              ? "Hash matches! DG14 data is authentic and unmodified." 
+              : "Hash mismatch! DG14 data may have been tampered with or corrupted."}`);
+          }
         }
         addLog(`  Status: ✓ Present`);
       } else {

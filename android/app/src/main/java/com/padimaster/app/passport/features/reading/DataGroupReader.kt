@@ -12,6 +12,7 @@ import org.jmrtd.lds.icao.DG1File
 import org.jmrtd.lds.icao.DG2File
 import org.jmrtd.lds.icao.DG11File
 import org.jmrtd.lds.icao.DG12File
+import org.jmrtd.lds.icao.DG14File
 import org.jmrtd.lds.icao.MRZInfo
 import org.jmrtd.lds.iso19794.FaceImageInfo
 import java.io.ByteArrayInputStream
@@ -221,6 +222,45 @@ class DataGroupReader(
     }
     
     /**
+     * Read DG14 (Security Options)
+     * Note: DG14 is optional and may not be present in all passports
+     */
+    fun readDG14(): PassportResult<DG14Data> {
+        return try {
+            logger.d("Reading DG14 (Security Options)...")
+            
+            val dg14In = service.getInputStream(PassportService.EF_DG14)
+            val dg14File = DG14File(dg14In)
+            
+            logger.d("✓ DG14 read successfully")
+            
+            // Extract DG14 fields
+            val dg14Data = dg14File.toDomain()
+            
+            // Log some key fields for debugging
+            logger.d("PACE Supported: ${dg14Data.paceSupported}")
+            logger.d("Chip Authentication Supported: ${dg14Data.chipAuthenticationSupported}")
+            logger.d("Active Authentication Supported: ${dg14Data.activeAuthenticationSupported}")
+            logger.d("Supported Protocols: ${dg14Data.supportedProtocols.joinToString(", ")}")
+            
+            PassportResult.Success(dg14Data)
+            
+        } catch (e: Exception) {
+            val errorMsg = e.message ?: "Unknown error"
+            logger.w("Could not read DG14: $errorMsg")
+            logger.w("Note: DG14 is optional and may not be present in all passports")
+            
+            PassportResult.Error(
+                PassportError.ReadError(
+                    message = "Failed to read DG14 (Security Options): $errorMsg",
+                    phase = "DG14",
+                    cause = e
+                )
+            )
+        }
+    }
+    
+    /**
      * Read SOD (Security Object Document)
      */
     fun readSOD(): PassportResult<SecurityObjectData> {
@@ -304,6 +344,7 @@ class DataGroupReader(
         dg2File: DG2File?,
         dg11File: org.jmrtd.lds.icao.DG11File?,
         dg12File: org.jmrtd.lds.icao.DG12File?,
+        dg14File: org.jmrtd.lds.icao.DG14File?,
         sodFile: SODFile
     ): PassiveAuthResult {
         val errors = mutableListOf<String>()
@@ -393,7 +434,31 @@ class DataGroupReader(
                 }
             }
             
-            // Mark hashes as valid if no errors so far (DG11/DG12 mismatch doesn't count as error)
+            // Verify DG14 hash if DG14 was read (done in Kotlin, but don't fail passive auth on mismatch)
+            var dg14HashValid: Boolean? = null
+            var dg14HashCalculated: String? = null
+            var dg14HashExpected: String? = null
+            if (dg14File != null) {
+                val dg14Hash = digest.digest(dg14File.encoded)
+                val dg14Expected = dataHashes[14]
+                
+                dg14HashCalculated = Base64.encodeToString(dg14Hash, Base64.NO_WRAP)
+                dg14HashExpected = dg14Expected?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+                
+                if (dg14Expected != null && Arrays.equals(dg14Hash, dg14Expected)) {
+                    dg14HashValid = true
+                    logger.d("✓ DG14 hash valid")
+                } else {
+                    dg14HashValid = false
+                    logger.w("✗ DG14 hash mismatch")
+                    logger.d("  Calculated: $dg14HashCalculated")
+                    logger.d("  Expected: $dg14HashExpected")
+                    // Note: DG14 hash mismatch doesn't fail passive auth since DG14 is optional
+                    // The hash data is sent to frontend for transparency
+                }
+            }
+            
+            // Mark hashes as valid if no errors so far (DG11/DG12/DG14 mismatch doesn't count as error)
             dataGroupHashesValid = errors.isEmpty()
             
             // Step 2: Certificate chain validation (skipped - will be done in JavaScript)
@@ -447,6 +512,9 @@ class DataGroupReader(
             if (dg12HashValid != null) {
                 logger.d("  DG12 Hash: ${if (dg12HashValid) "✓ VALID" else "✗ INVALID"}")
             }
+            if (dg14HashValid != null) {
+                logger.d("  DG14 Hash: ${if (dg14HashValid) "✓ VALID" else "✗ INVALID"}")
+            }
             logger.d("  Certificate Chain: ⚠ DEFERRED TO FRONTEND")
             logger.d("  Digital Signature: ${if (signatureValid) "✓ VALID" else "✗ INVALID"}")
             logger.d("  Overall: ${if (success) "✓ SUCCESS" else "✗ FAILED"}")
@@ -466,7 +534,10 @@ class DataGroupReader(
                 dg11HashExpected = dg11HashExpected,
                 dg12HashValid = dg12HashValid,
                 dg12HashCalculated = dg12HashCalculated,
-                dg12HashExpected = dg12HashExpected
+                dg12HashExpected = dg12HashExpected,
+                dg14HashValid = dg14HashValid,
+                dg14HashCalculated = dg14HashCalculated,
+                dg14HashExpected = dg14HashExpected
             )
             
         } catch (e: Exception) {
@@ -484,7 +555,10 @@ class DataGroupReader(
                 dg11HashExpected = null,
                 dg12HashValid = null,
                 dg12HashCalculated = null,
-                dg12HashExpected = null
+                dg12HashExpected = null,
+                dg14HashValid = null,
+                dg14HashCalculated = null,
+                dg14HashExpected = null
             )
         }
     }
@@ -724,6 +798,102 @@ private fun parseDG12String(rawString: String): Map<String, String> {
             result["otherDocumentDetails"] = fields[3]
         }
         // Additional fields can be parsed as needed based on actual DG12 structure
+        
+    } catch (e: Exception) {
+        // If parsing fails, return empty map (rawData will still be available)
+    }
+    
+    return result
+}
+
+/**
+ * Extension function to convert DG14File to domain model
+ */
+private fun DG14File.toDomain(): DG14Data {
+    // Parse DG14File data from toString() representation
+    // Format: "DG14File [field1, field2, ...]"
+    return try {
+        val rawString = this.toString()
+        
+        // Parse the toString() output
+        val parsed = parseDG14String(rawString)
+        
+        // Extract supported protocols from the parsed data
+        val supportedProtocols = mutableListOf<String>()
+        if (parsed["paceSupported"] == "true") supportedProtocols.add("PACE")
+        if (parsed["chipAuthSupported"] == "true") supportedProtocols.add("Chip Authentication")
+        if (parsed["activeAuthSupported"] == "true") supportedProtocols.add("Active Authentication")
+        if (parsed["terminalAuthSupported"] == "true") supportedProtocols.add("Terminal Authentication")
+        
+        // Build security options map
+        val securityOptions = mutableMapOf<String, String>()
+        parsed.forEach { (key, value) ->
+            if (key != "paceSupported" && key != "chipAuthSupported" && 
+                key != "activeAuthSupported" && key != "terminalAuthSupported") {
+                securityOptions[key] = value
+            }
+        }
+        
+        DG14Data(
+            paceSupported = parsed["paceSupported"] == "true",
+            paceInfo = parsed["paceInfo"],
+            chipAuthenticationSupported = parsed["chipAuthSupported"] == "true",
+            chipAuthenticationInfo = parsed["chipAuthInfo"],
+            activeAuthenticationSupported = parsed["activeAuthSupported"] == "true",
+            activeAuthenticationInfo = parsed["activeAuthInfo"],
+            terminalAuthenticationSupported = parsed["terminalAuthSupported"] == "true",
+            terminalAuthenticationInfo = parsed["terminalAuthInfo"],
+            supportedProtocols = supportedProtocols,
+            securityOptions = securityOptions,
+            rawData = rawString
+        )
+    } catch (e: Exception) {
+        // Fallback: return minimal data with raw string
+        DG14Data(
+            rawData = this.toString()
+        )
+    }
+}
+
+/**
+ * Parse DG14File toString() output
+ * Format: "DG14File [field1, field2, ...]"
+ * DG14 contains security protocol information (PACE, Chip Auth, Active Auth, etc.)
+ */
+private fun parseDG14String(rawString: String): Map<String, String> {
+    val result = mutableMapOf<String, String>()
+    
+    try {
+        // Extract content between brackets
+        val startIdx = rawString.indexOf('[')
+        val endIdx = rawString.lastIndexOf(']')
+        if (startIdx == -1 || endIdx == -1) return result
+        
+        val content = rawString.substring(startIdx + 1, endIdx)
+        
+        // For DG14, the structure is typically more complex
+        // It may contain security protocol information
+        // We'll parse it similar to other DGs but handle the specific DG14 format
+        
+        // Check for common security protocol indicators in the string
+        if (rawString.contains("PACE", ignoreCase = true)) {
+            result["paceSupported"] = "true"
+        }
+        if (rawString.contains("Chip Authentication", ignoreCase = true) || 
+            rawString.contains("CA", ignoreCase = true)) {
+            result["chipAuthSupported"] = "true"
+        }
+        if (rawString.contains("Active Authentication", ignoreCase = true) || 
+            rawString.contains("AA", ignoreCase = true)) {
+            result["activeAuthSupported"] = "true"
+        }
+        if (rawString.contains("Terminal Authentication", ignoreCase = true) || 
+            rawString.contains("TA", ignoreCase = true)) {
+            result["terminalAuthSupported"] = "true"
+        }
+        
+        // Store raw content for further analysis
+        result["rawContent"] = content
         
     } catch (e: Exception) {
         // If parsing fails, return empty map (rawData will still be available)

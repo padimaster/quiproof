@@ -18,6 +18,7 @@ import org.jmrtd.lds.icao.DG1File
 import org.jmrtd.lds.icao.DG2File
 import org.jmrtd.lds.icao.DG11File
 import org.jmrtd.lds.icao.DG12File
+import org.jmrtd.lds.icao.DG14File
 import org.jmrtd.lds.SODFile
 
 /**
@@ -43,6 +44,7 @@ class PassportOrchestrator(
     private var dg2FileRaw: DG2File? = null
     private var dg11FileRaw: DG11File? = null
     private var dg12FileRaw: DG12File? = null
+    private var dg14FileRaw: DG14File? = null
     private var sodFileRaw: SODFile? = null
     
     /**
@@ -197,7 +199,21 @@ class PassportOrchestrator(
                 }
             }
             
-            // Step 7: Read SOD
+            // Step 7: Read DG14 (Security Options) - optional, don't fail if not available
+            onProgress?.invoke(ReadPhase.READING_DG14, "Reading DG14 (Security Options)...")
+            
+            val dg14Data = when (val dg14Result = reader.readDG14()) {
+                is PassportResult.Success -> {
+                    logger.d("✓ DG14 (Security Options) read successfully")
+                    dg14Result.data
+                }
+                is PassportResult.Error -> {
+                    logger.w("Could not read DG14 (Security Options): ${dg14Result.error.message}")
+                    null // DG14 is optional, continue without it
+                }
+            }
+            
+            // Step 8: Read SOD
             onProgress?.invoke(ReadPhase.READING_SOD, "Reading SOD (Security Object)...")
             
             val sodData = when (val sodResult = reader.readSOD()) {
@@ -207,7 +223,7 @@ class PassportOrchestrator(
             
             logger.d("✓ SOD read successfully")
             
-            // Step 8: Passive Authentication
+            // Step 9: Passive Authentication
             onProgress?.invoke(ReadPhase.PASSIVE_AUTH, "Performing passive authentication...")
             
             val passiveAuthResult = try {
@@ -242,10 +258,19 @@ class PassportOrchestrator(
                     }
                 } else null
                 
+                dg14FileRaw = if (dg14Data != null) {
+                    try {
+                        val dg14In = service.getInputStream(PassportService.EF_DG14)
+                        DG14File(dg14In)
+                    } catch (e: Exception) {
+                        null
+                    }
+                } else null
+                
                 val sodIn = service.getInputStream(PassportService.EF_SOD)
                 sodFileRaw = SODFile(sodIn)
                 
-                reader.performPassiveAuth(dg1FileRaw!!, dg2FileRaw, dg11FileRaw, dg12FileRaw, sodFileRaw!!)
+                reader.performPassiveAuth(dg1FileRaw!!, dg2FileRaw, dg11FileRaw, dg12FileRaw, dg14FileRaw, sodFileRaw!!)
             } catch (e: Exception) {
                 logger.w("Could not perform passive authentication: ${e.message}")
                 null
@@ -267,6 +292,7 @@ class PassportOrchestrator(
                     photo = photoData,
                     dg11 = dg11Data,
                     dg12 = dg12Data,
+                    dg14 = dg14Data,
                     passiveAuth = passiveAuthResult
                 )
             )
