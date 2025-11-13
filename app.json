@@ -47,7 +47,9 @@
       "reactCompiler": true
     },
     "extra": {
-      "router": {},
+      "router": {
+        "origin": false
+      },
       "eas": {
         "projectId": "f87066d7-80bc-4a0d-8cac-029d29f45f34"
       }

@@ -1,25 +1,25 @@
 import PassportReader, {
-    PassportData,
-    PassportReaderModule,
+  PassportData,
+  PassportReaderModule,
 } from "@/modules/passport.module";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-    ActivityIndicator,
-    Alert,
-    Image,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    View,
+  ActivityIndicator,
+  Alert,
+  Image,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from "react-native";
 
 const PassportReaderComponent: React.FC = () => {
   const isMountedRef = useRef(true);
-  const [documentNumber, setDocumentNumber] = useState("");
-  const [dateOfBirth, setDateOfBirth] = useState("");
-  const [dateOfExpiry, setDateOfExpiry] = useState("");
+  const [documentNumber, setDocumentNumber] = useState("038714186");
+  const [dateOfBirth, setDateOfBirth] = useState("010704");
+  const [dateOfExpiry, setDateOfExpiry] = useState("321005");
   const [isReading, setIsReading] = useState(false);
   const [readingStatus, setReadingStatus] = useState("");
   const [passportData, setPassportData] = useState<PassportData | null>(null);
