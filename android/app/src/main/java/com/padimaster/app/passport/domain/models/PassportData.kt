@@ -7,7 +7,10 @@ package com.padimaster.app.passport.domain.models
 data class PassportData(
     val mrz: MrzData,
     val sod: SecurityObjectData,
-    val photo: PhotoData? = null
+    val photo: PhotoData? = null,
+    val dg11: DG11Data? = null, // Additional Personal Details
+    val dg12: DG12Data? = null, // Additional Document Details
+    val passiveAuth: PassiveAuthResult? = null
 )
 
 data class MrzData(
@@ -26,7 +29,10 @@ data class MrzData(
 data class SecurityObjectData(
     val signatureAlgorithm: String,
     val digestAlgorithm: String,
-    val certificate: String // Base64 encoded
+    val certificate: String, // Base64 encoded
+    val certificates: List<String> = emptyList(), // All DSC certificates (base64)
+    val eContent: String? = null, // SOD eContent (base64) for signature verification
+    val dataGroupHashes: Map<Int, String> = emptyMap() // Data group number -> hash (base64)
 )
 
 data class PhotoData(
@@ -34,6 +40,50 @@ data class PhotoData(
     val mimeType: String,
     val width: Int,
     val height: Int
+)
+
+data class DG11Data(
+    val fullName: String? = null,
+    val personalNumber: String? = null,
+    val placeOfBirth: String? = null,
+    val dateOfBirth: String? = null, // Full date format (may differ from MRZ)
+    val gender: String? = null,
+    val nationality: String? = null,
+    val residenceAddress: String? = null,
+    val telephone: String? = null,
+    val profession: String? = null,
+    val title: String? = null,
+    val personalSummary: String? = null,
+    val otherNames: List<String> = emptyList(),
+    val rawData: String? = null // Raw DG11 data for debugging
+)
+
+data class DG12Data(
+    val issuingAuthority: String? = null,
+    val dateOfIssue: String? = null,
+    val nameOfHolder: String? = null, // Alternative name format
+    val otherDocumentDetails: String? = null,
+    val endorsements: List<String> = emptyList(),
+    val taxOrExitRequirements: String? = null,
+    val imageOfFront: String? = null, // Base64 encoded image if present
+    val imageOfRear: String? = null, // Base64 encoded image if present
+    val rawData: String? = null // Raw DG12 data for debugging
+)
+
+data class PassiveAuthResult(
+    val success: Boolean,
+    val dataGroupHashesValid: Boolean,
+    val certificateChainValid: Boolean? = null, // null = not validated (do in JS)
+    val signatureValid: Boolean,
+    val errors: List<String> = emptyList(),
+    // DG11 hash verification (done in Kotlin, sent to frontend for transparency)
+    val dg11HashValid: Boolean? = null, // null = DG11 not present, true/false = valid/invalid
+    val dg11HashCalculated: String? = null, // Base64 encoded calculated hash
+    val dg11HashExpected: String? = null, // Base64 encoded expected hash from SOD
+    // DG12 hash verification (done in Kotlin, sent to frontend for transparency)
+    val dg12HashValid: Boolean? = null, // null = DG12 not present, true/false = valid/invalid
+    val dg12HashCalculated: String? = null, // Base64 encoded calculated hash
+    val dg12HashExpected: String? = null // Base64 encoded expected hash from SOD
 )
 
 data class BacCredentials(

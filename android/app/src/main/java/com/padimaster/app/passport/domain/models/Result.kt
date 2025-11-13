@@ -92,7 +92,10 @@ enum class ReadPhase {
     AUTHENTICATION,
     READING_DG1,
     READING_DG2,
+    READING_DG11,
+    READING_DG12,
     READING_SOD,
+    PASSIVE_AUTH,
     COMPLETE
 }
 

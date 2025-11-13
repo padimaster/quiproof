@@ -37,7 +37,7 @@ class PassportReaderModuleRefactored(reactContext: ReactApplicationContext) :
     private val backgroundExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     
     // Orchestrator for passport operations
-    private var orchestrator = PassportOrchestrator()
+    private var orchestrator = PassportOrchestrator(reactContext)
     
     // Current tag storage for Phase 2
     private var currentTag: Tag? = null

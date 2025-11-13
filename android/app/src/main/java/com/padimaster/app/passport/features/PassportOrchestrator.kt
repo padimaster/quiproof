@@ -1,5 +1,6 @@
 package com.padimaster.app.passport.features
 
+import android.content.Context
 import android.nfc.Tag
 import android.nfc.tech.IsoDep
 import android.util.Log
@@ -13,6 +14,11 @@ import com.padimaster.app.passport.features.reading.strategies.PlainCommandStrat
 import com.padimaster.app.passport.features.reading.strategies.SfidStrategy
 import com.padimaster.app.passport.features.reading.strategies.StandardPassportStrategy
 import org.jmrtd.PassportService
+import org.jmrtd.lds.icao.DG1File
+import org.jmrtd.lds.icao.DG2File
+import org.jmrtd.lds.icao.DG11File
+import org.jmrtd.lds.icao.DG12File
+import org.jmrtd.lds.SODFile
 
 /**
  * Orchestrates the entire passport reading flow
@@ -23,12 +29,21 @@ import org.jmrtd.PassportService
  * - Manage lifecycle of connections and services
  * - Report progress
  */
-class PassportOrchestrator {
+class PassportOrchestrator(
+    private val context: Context
+) {
     
     private val logger = Logger("PassportOrchestrator")
     
     private var connectionManager: NfcConnectionManager? = null
     private var authenticator: BacAuthenticator? = null
+    
+    // Store raw files for passive authentication
+    private var dg1FileRaw: DG1File? = null
+    private var dg2FileRaw: DG2File? = null
+    private var dg11FileRaw: DG11File? = null
+    private var dg12FileRaw: DG12File? = null
+    private var sodFileRaw: SODFile? = null
     
     /**
      * Read raw data from NFC chip (Phase 1)
@@ -142,7 +157,7 @@ class PassportOrchestrator {
             // Step 4: Read DG2 (Photo) - optional, don't fail if not available
             onProgress?.invoke(ReadPhase.READING_DG2, "Reading DG2 (Photo)...")
             
-            val reader = DataGroupReader(service)
+            val reader = DataGroupReader(service, context)
             val photoData = when (val photoResult = reader.readDG2()) {
                 is PassportResult.Success -> {
                     logger.d("✓ DG2 (Photo) read successfully")
@@ -154,7 +169,35 @@ class PassportOrchestrator {
                 }
             }
             
-            // Step 5: Read SOD
+            // Step 5: Read DG11 (Additional Personal Details) - optional, don't fail if not available
+            onProgress?.invoke(ReadPhase.READING_DG11, "Reading DG11 (Additional Personal Details)...")
+            
+            val dg11Data = when (val dg11Result = reader.readDG11()) {
+                is PassportResult.Success -> {
+                    logger.d("✓ DG11 (Additional Personal Details) read successfully")
+                    dg11Result.data
+                }
+                is PassportResult.Error -> {
+                    logger.w("Could not read DG11 (Additional Personal Details): ${dg11Result.error.message}")
+                    null // DG11 is optional, continue without it
+                }
+            }
+            
+            // Step 6: Read DG12 (Additional Document Details) - optional, don't fail if not available
+            onProgress?.invoke(ReadPhase.READING_DG12, "Reading DG12 (Additional Document Details)...")
+            
+            val dg12Data = when (val dg12Result = reader.readDG12()) {
+                is PassportResult.Success -> {
+                    logger.d("✓ DG12 (Additional Document Details) read successfully")
+                    dg12Result.data
+                }
+                is PassportResult.Error -> {
+                    logger.w("Could not read DG12 (Additional Document Details): ${dg12Result.error.message}")
+                    null // DG12 is optional, continue without it
+                }
+            }
+            
+            // Step 7: Read SOD
             onProgress?.invoke(ReadPhase.READING_SOD, "Reading SOD (Security Object)...")
             
             val sodData = when (val sodResult = reader.readSOD()) {
@@ -164,7 +207,53 @@ class PassportOrchestrator {
             
             logger.d("✓ SOD read successfully")
             
-            // Step 6: Complete
+            // Step 8: Passive Authentication
+            onProgress?.invoke(ReadPhase.PASSIVE_AUTH, "Performing passive authentication...")
+            
+            val passiveAuthResult = try {
+                // Get raw files for passive authentication
+                val dg1In = service.getInputStream(PassportService.EF_DG1)
+                dg1FileRaw = DG1File(dg1In)
+                
+                dg2FileRaw = if (photoData != null) {
+                    try {
+                        val dg2In = service.getInputStream(PassportService.EF_DG2)
+                        DG2File(dg2In)
+                    } catch (e: Exception) {
+                        null
+                    }
+                } else null
+                
+                dg11FileRaw = if (dg11Data != null) {
+                    try {
+                        val dg11In = service.getInputStream(PassportService.EF_DG11)
+                        DG11File(dg11In)
+                    } catch (e: Exception) {
+                        null
+                    }
+                } else null
+                
+                dg12FileRaw = if (dg12Data != null) {
+                    try {
+                        val dg12In = service.getInputStream(PassportService.EF_DG12)
+                        DG12File(dg12In)
+                    } catch (e: Exception) {
+                        null
+                    }
+                } else null
+                
+                val sodIn = service.getInputStream(PassportService.EF_SOD)
+                sodFileRaw = SODFile(sodIn)
+                
+                reader.performPassiveAuth(dg1FileRaw!!, dg2FileRaw, dg11FileRaw, dg12FileRaw, sodFileRaw!!)
+            } catch (e: Exception) {
+                logger.w("Could not perform passive authentication: ${e.message}")
+                null
+            }
+            
+            logger.d("✓ Passive authentication ${if (passiveAuthResult?.success == true) "succeeded" else "completed"}")
+            
+            // Step 8: Complete
             onProgress?.invoke(ReadPhase.COMPLETE, "Passport data read successfully")
             
             logger.d("========================================")
@@ -175,7 +264,10 @@ class PassportOrchestrator {
                 PassportData(
                     mrz = mrzData,
                     sod = sodData,
-                    photo = photoData
+                    photo = photoData,
+                    dg11 = dg11Data,
+                    dg12 = dg12Data,
+                    passiveAuth = passiveAuthResult
                 )
             )
             

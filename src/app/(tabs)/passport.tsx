@@ -214,13 +214,16 @@ const PassportReaderScreen = () => {
         console.log("📦 Raw bytes:", event.bytes);
         console.log("📦 Hex dump lines:", event.hexDump);
         
-        addLog("✓ Raw Data Received");
-        addLog(`Status: ${event.statusWord} - ${event.statusMessage}`);
-        addLog(`SW1: 0x${event.sw1?.toString(16).toUpperCase().padStart(2, '0')} SW2: 0x${event.sw2?.toString(16).toUpperCase().padStart(2, '0')}`);
-        addLog(`Length: ${event.responseLength} bytes`);
+        addLog("========================================");
+        addLog("📦 PHASE 1 COMPLETE: Raw Data Read");
+        addLog("========================================");
+        addLog(`✓ Status: ${event.statusWord} - ${event.statusMessage}`);
+        addLog(`✓ SW1: 0x${event.sw1?.toString(16).toUpperCase().padStart(2, '0')} SW2: 0x${event.sw2?.toString(16).toUpperCase().padStart(2, '0')}`);
+        addLog(`✓ Data Length: ${event.responseLength} bytes`);
         if (event.bytes) {
-          addLog(`Bytes: ${event.bytes.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')}`);
+          addLog(`✓ Response: ${event.bytes.slice(0, 20).map((b: number) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')}${event.bytes.length > 20 ? '...' : ''}`);
         }
+        addLog("");
 
         setRawData(event);
 
@@ -255,10 +258,12 @@ const PassportReaderScreen = () => {
     console.log("Adding listener: onReadProgress");
     subscriptions.push(
       eventEmitter.addListener("onReadProgress", (event: NFCEvent) => {
-        console.log("📊 onReadProgress event received:", event);
-        if (event.message) {
-          setReadProgress(event.message);
-          addLog(`📊 ${event.message}`);
+        const message = event.message || "";
+        const phase = event.phase || "";
+        console.log(`📊 Phase: ${phase} - ${message}`);
+        if (message) {
+          setReadProgress(message);
+          addLog(`📊 [${phase.toUpperCase()}] ${message}`);
         }
       })
     );
@@ -452,9 +457,143 @@ const PassportReaderScreen = () => {
       setIsReadingFull(false);
       setReadProgress("");
 
-      addLog("✓ Full passport read completed!");
-      addLog(`MRZ: ${result.mrz}`);
-      addLog(`Name: ${result.primaryIdentifier} ${result.secondaryIdentifier}`);
+      addLog("========================================");
+      addLog("📖 PHASE 2 COMPLETE: Full Passport Data");
+      addLog("========================================");
+      
+      // MRZ Data
+      addLog("📋 MRZ Information:");
+      addLog(`  • Document: ${result.documentCode}`);
+      addLog(`  • Number: ${result.documentNumber}`);
+      addLog(`  • Issuing State: ${result.issuingState}`);
+      addLog(`  • Name: ${result.primaryIdentifier} ${result.secondaryIdentifier}`);
+      addLog(`  • Nationality: ${result.nationality}`);
+      addLog(`  • DOB: ${result.dateOfBirth}`);
+      addLog(`  • Expiry: ${result.dateOfExpiry}`);
+      addLog(`  • Gender: ${result.gender}`);
+      addLog("");
+      
+      // Photo
+      if (result.photo) {
+        addLog("📸 Photo Data:");
+        addLog(`  • Format: ${result.photo.mimeType}`);
+        addLog(`  • Dimensions: ${result.photo.width}×${result.photo.height}px`);
+        addLog(`  • Size: ${Math.round(result.photo.base64.length * 0.75 / 1024)}KB`);
+        addLog("");
+      }
+      
+      // Security Info
+      addLog("🔐 Security Information:");
+      addLog(`  • Digest Algorithm: ${result.digestAlgorithm}`);
+      addLog(`  • Signature Algorithm: ${result.signatureAlgorithm}`);
+      addLog("");
+      
+      // Passive Authentication
+      if (result.passiveAuth) {
+        addLog("🔒 Passive Authentication Results:");
+        addLog(`  • Overall Status: ${result.passiveAuth.success ? "✓ VERIFIED" : "✗ FAILED"}`);
+        addLog(`  • Data Group Hashes: ${result.passiveAuth.dataGroupHashesValid ? "✓ Valid" : "✗ Invalid"}`);
+        addLog(`  • Digital Signature: ${result.passiveAuth.signatureValid ? "✓ Valid" : "✗ Invalid"}`);
+        addLog(`  • Certificate Chain: ${result.passiveAuth.certificateChainValid ? "✓ Valid" : "⚠ Not Verified"}`);
+        
+        if (result.passiveAuth.errors && result.passiveAuth.errors.length > 0) {
+          addLog("  ⚠ Validation Warnings/Errors:");
+          result.passiveAuth.errors.forEach((error: string) => {
+            addLog(`    • ${error}`);
+          });
+        }
+        addLog("");
+      }
+      
+      // Data Groups Summary
+      addLog("========================================");
+      addLog("📊 DATA GROUPS SUMMARY");
+      addLog("========================================");
+      addLog("");
+      
+      // DG1 (MRZ)
+      addLog("DG1 (Machine Readable Zone):");
+      addLog("-----");
+      addLog(`  Document Code: ${result.documentCode || "N/A"}`);
+      addLog(`  Document Number: ${result.documentNumber || "N/A"}`);
+      addLog(`  Issuing State: ${result.issuingState || "N/A"}`);
+      addLog(`  Name: ${result.primaryIdentifier || ""} ${result.secondaryIdentifier || ""}`.trim() || "N/A");
+      addLog(`  Nationality: ${result.nationality || "N/A"}`);
+      addLog(`  Date of Birth: ${result.dateOfBirth || "N/A"}`);
+      addLog(`  Date of Expiry: ${result.dateOfExpiry || "N/A"}`);
+      addLog(`  Gender: ${result.gender || "N/A"}`);
+      addLog("");
+      
+      // DG2 (Photo)
+      addLog("DG2 (Facial Biometric):");
+      addLog("-----");
+      if (result.photo) {
+        addLog(`  Format: ${result.photo.mimeType || "N/A"}`);
+        addLog(`  Dimensions: ${result.photo.width || "N/A"}×${result.photo.height || "N/A"}px`);
+        addLog(`  Size: ${Math.round(result.photo.base64.length * 0.75 / 1024)}KB`);
+        addLog(`  Status: ✓ Present`);
+      } else {
+        addLog(`  Status: ✗ Not available`);
+      }
+      addLog("");
+      
+      // DG11 (Additional Personal Details)
+      addLog("DG11 (Additional Personal Details):");
+      addLog("-----");
+      if (result.dg11) {
+        addLog(`  Full Name: ${result.dg11.fullName || "N/A"}`);
+        addLog(`  Personal Number: ${result.dg11.personalNumber || "N/A"}`);
+        addLog(`  Place of Birth: ${result.dg11.placeOfBirth || "N/A"}`);
+        addLog(`  Date of Birth: ${result.dg11.dateOfBirth || "N/A"}`);
+        addLog(`  Gender: ${result.dg11.gender || "N/A"}`);
+        addLog(`  Nationality: ${result.dg11.nationality || "N/A"}`);
+        addLog(`  Residence Address: ${result.dg11.residenceAddress || "N/A"}`);
+        addLog(`  Telephone: ${result.dg11.telephone || "N/A"}`);
+        addLog(`  Profession: ${result.dg11.profession || "N/A"}`);
+        addLog(`  Title: ${result.dg11.title || "N/A"}`);
+        addLog(`  Personal Summary: ${result.dg11.personalSummary || "N/A"}`);
+        if (result.dg11.otherNames && result.dg11.otherNames.length > 0) {
+          addLog(`  Other Names: ${result.dg11.otherNames.join(", ")}`);
+        } else {
+          addLog(`  Other Names: N/A`);
+        }
+        if (result.passiveAuth?.dg11HashValid !== undefined) {
+          addLog(`  Hash Verification: ${result.passiveAuth.dg11HashValid ? "✓ Valid" : "✗ Invalid"}`);
+        }
+        addLog(`  Status: ✓ Present`);
+      } else {
+        addLog(`  Status: ✗ Not available`);
+      }
+      addLog("");
+      
+      // DG12 (Additional Document Details)
+      addLog("DG12 (Additional Document Details):");
+      addLog("-----");
+      if (result.dg12) {
+        addLog(`  Issuing Authority: ${result.dg12.issuingAuthority || "N/A"}`);
+        addLog(`  Date of Issue: ${result.dg12.dateOfIssue || "N/A"}`);
+        addLog(`  Name of Holder: ${result.dg12.nameOfHolder || "N/A"}`);
+        addLog(`  Other Document Details: ${result.dg12.otherDocumentDetails || "N/A"}`);
+        addLog(`  Tax/Exit Requirements: ${result.dg12.taxOrExitRequirements || "N/A"}`);
+        if (result.dg12.endorsements && result.dg12.endorsements.length > 0) {
+          addLog(`  Endorsements: ${result.dg12.endorsements.join(", ")}`);
+        } else {
+          addLog(`  Endorsements: N/A`);
+        }
+        addLog(`  Image of Front: ${result.dg12.imageOfFront ? "✓ Present" : "N/A"}`);
+        addLog(`  Image of Rear: ${result.dg12.imageOfRear ? "✓ Present" : "N/A"}`);
+        if (result.passiveAuth?.dg12HashValid !== undefined) {
+          addLog(`  Hash Verification: ${result.passiveAuth.dg12HashValid ? "✓ Valid" : "✗ Invalid"}`);
+        }
+        addLog(`  Status: ✓ Present`);
+      } else {
+        addLog(`  Status: ✗ Not available`);
+      }
+      addLog("");
+      
+      addLog("========================================");
+      addLog("✅ PASSPORT READ SUCCESSFULLY");
+      addLog("========================================");
 
       Alert.alert(
         "Success!",
@@ -770,6 +909,55 @@ const PassportReaderScreen = () => {
             <Text style={styles.dataLabel}>Signature Algorithm:</Text>
             <Text style={styles.dataValue}>{passportData.signatureAlgorithm}</Text>
           </View>
+          
+          {/* Passive Authentication Results */}
+          {passportData.passiveAuth && (
+            <>
+              <View style={styles.separator} />
+              <Text style={styles.dataSubtitle}>🔐 Passive Authentication:</Text>
+              
+              <View style={[
+                styles.authResultContainer,
+                passportData.passiveAuth.success ? styles.authSuccess : styles.authFailed
+              ]}>
+                <Text style={styles.authResultTitle}>
+                  {passportData.passiveAuth.success ? "✓ VERIFIED" : "✗ VERIFICATION FAILED"}
+                </Text>
+                
+                <View style={styles.authChecks}>
+                  <View style={styles.authCheckRow}>
+                    <Text style={passportData.passiveAuth.dataGroupHashesValid ? styles.checkSuccess : styles.checkFailed}>
+                      {passportData.passiveAuth.dataGroupHashesValid ? "✓" : "✗"}
+                    </Text>
+                    <Text style={styles.authCheckLabel}>Data Group Hashes</Text>
+                  </View>
+                  
+                  <View style={styles.authCheckRow}>
+                    <Text style={passportData.passiveAuth.signatureValid ? styles.checkSuccess : styles.checkFailed}>
+                      {passportData.passiveAuth.signatureValid ? "✓" : "✗"}
+                    </Text>
+                    <Text style={styles.authCheckLabel}>Digital Signature</Text>
+                  </View>
+                  
+                  <View style={styles.authCheckRow}>
+                    <Text style={passportData.passiveAuth.certificateChainValid ? styles.checkSuccess : styles.checkWarning}>
+                      {passportData.passiveAuth.certificateChainValid ? "✓" : "⚠"}
+                    </Text>
+                    <Text style={styles.authCheckLabel}>Certificate Chain</Text>
+                  </View>
+                </View>
+                
+                {passportData.passiveAuth.errors && passportData.passiveAuth.errors.length > 0 && (
+                  <View style={styles.authErrors}>
+                    <Text style={styles.authErrorsTitle}>Errors:</Text>
+                    {passportData.passiveAuth.errors.map((error: string, index: number) => (
+                      <Text key={index} style={styles.authErrorText}>• {error}</Text>
+                    ))}
+                  </View>
+                )}
+              </View>
+            </>
+          )}
         </View>
       )}
 
@@ -1192,6 +1380,71 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: "#666",
     marginTop: 8,
+  },
+  authResultContainer: {
+    marginTop: 12,
+    padding: 16,
+    borderRadius: 8,
+    borderWidth: 2,
+  },
+  authSuccess: {
+    backgroundColor: "#E8F5E9",
+    borderColor: "#4CAF50",
+  },
+  authFailed: {
+    backgroundColor: "#FFEBEE",
+    borderColor: "#F44336",
+  },
+  authResultTitle: {
+    fontSize: 16,
+    fontWeight: "bold",
+    marginBottom: 12,
+    textAlign: "center",
+  },
+  authChecks: {
+    marginTop: 8,
+  },
+  authCheckRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  authCheckLabel: {
+    fontSize: 14,
+    color: "#333",
+    marginLeft: 8,
+  },
+  checkSuccess: {
+    fontSize: 20,
+    color: "#4CAF50",
+    fontWeight: "bold",
+  },
+  checkFailed: {
+    fontSize: 20,
+    color: "#F44336",
+    fontWeight: "bold",
+  },
+  checkWarning: {
+    fontSize: 20,
+    color: "#FF9800",
+    fontWeight: "bold",
+  },
+  authErrors: {
+    marginTop: 12,
+    padding: 8,
+    backgroundColor: "#FFF",
+    borderRadius: 4,
+  },
+  authErrorsTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: "#F44336",
+    marginBottom: 4,
+  },
+  authErrorText: {
+    fontSize: 11,
+    color: "#666",
+    marginBottom: 2,
   },
 });
 

@@ -55,6 +55,26 @@ class ReactNativeBridge(
             putString("digestAlgorithm", data.sod.digestAlgorithm)
             putString("certificate", data.sod.certificate)
             
+            // Certificate data for frontend validation
+            putArray("certificates", Arguments.createArray().apply {
+                data.sod.certificates.forEach { cert ->
+                    pushString(cert)
+                }
+            })
+            
+            if (data.sod.eContent != null) {
+                putString("eContent", data.sod.eContent)
+            } else {
+                putNull("eContent")
+            }
+            
+            // Data group hashes
+            putMap("dataGroupHashes", Arguments.createMap().apply {
+                data.sod.dataGroupHashes.forEach { (dgNumber, hash) ->
+                    putString(dgNumber.toString(), hash)
+                }
+            })
+            
             // Photo data (if available)
             if (data.photo != null) {
                 putMap("photo", Arguments.createMap().apply {
@@ -65,6 +85,121 @@ class ReactNativeBridge(
                 })
             } else {
                 putNull("photo")
+            }
+            
+            // DG11 data (Additional Personal Details) - if available
+            if (data.dg11 != null) {
+                putMap("dg11", Arguments.createMap().apply {
+                    if (data.dg11.fullName != null) putString("fullName", data.dg11.fullName) else putNull("fullName")
+                    if (data.dg11.personalNumber != null) putString("personalNumber", data.dg11.personalNumber) else putNull("personalNumber")
+                    if (data.dg11.placeOfBirth != null) putString("placeOfBirth", data.dg11.placeOfBirth) else putNull("placeOfBirth")
+                    if (data.dg11.dateOfBirth != null) putString("dateOfBirth", data.dg11.dateOfBirth) else putNull("dateOfBirth")
+                    if (data.dg11.gender != null) putString("gender", data.dg11.gender) else putNull("gender")
+                    if (data.dg11.nationality != null) putString("nationality", data.dg11.nationality) else putNull("nationality")
+                    if (data.dg11.residenceAddress != null) putString("residenceAddress", data.dg11.residenceAddress) else putNull("residenceAddress")
+                    if (data.dg11.telephone != null) putString("telephone", data.dg11.telephone) else putNull("telephone")
+                    if (data.dg11.profession != null) putString("profession", data.dg11.profession) else putNull("profession")
+                    if (data.dg11.title != null) putString("title", data.dg11.title) else putNull("title")
+                    if (data.dg11.personalSummary != null) putString("personalSummary", data.dg11.personalSummary) else putNull("personalSummary")
+                    if (data.dg11.otherNames.isNotEmpty()) {
+                        putArray("otherNames", Arguments.createArray().apply {
+                            data.dg11.otherNames.forEach { name ->
+                                pushString(name)
+                            }
+                        })
+                    } else {
+                        putArray("otherNames", Arguments.createArray())
+                    }
+                    if (data.dg11.rawData != null) putString("rawData", data.dg11.rawData) else putNull("rawData")
+                })
+            } else {
+                putNull("dg11")
+            }
+            
+            // DG12 data (Additional Document Details) - if available
+            if (data.dg12 != null) {
+                putMap("dg12", Arguments.createMap().apply {
+                    if (data.dg12.issuingAuthority != null) putString("issuingAuthority", data.dg12.issuingAuthority) else putNull("issuingAuthority")
+                    if (data.dg12.dateOfIssue != null) putString("dateOfIssue", data.dg12.dateOfIssue) else putNull("dateOfIssue")
+                    if (data.dg12.nameOfHolder != null) putString("nameOfHolder", data.dg12.nameOfHolder) else putNull("nameOfHolder")
+                    if (data.dg12.otherDocumentDetails != null) putString("otherDocumentDetails", data.dg12.otherDocumentDetails) else putNull("otherDocumentDetails")
+                    if (data.dg12.taxOrExitRequirements != null) putString("taxOrExitRequirements", data.dg12.taxOrExitRequirements) else putNull("taxOrExitRequirements")
+                    if (data.dg12.imageOfFront != null) putString("imageOfFront", data.dg12.imageOfFront) else putNull("imageOfFront")
+                    if (data.dg12.imageOfRear != null) putString("imageOfRear", data.dg12.imageOfRear) else putNull("imageOfRear")
+                    if (data.dg12.endorsements.isNotEmpty()) {
+                        putArray("endorsements", Arguments.createArray().apply {
+                            data.dg12.endorsements.forEach { endorsement ->
+                                pushString(endorsement)
+                            }
+                        })
+                    } else {
+                        putArray("endorsements", Arguments.createArray())
+                    }
+                    if (data.dg12.rawData != null) putString("rawData", data.dg12.rawData) else putNull("rawData")
+                })
+            } else {
+                putNull("dg12")
+            }
+            
+            // Passive authentication results (if available)
+            if (data.passiveAuth != null) {
+                putMap("passiveAuth", Arguments.createMap().apply {
+                    putBoolean("success", data.passiveAuth.success)
+                    putBoolean("dataGroupHashesValid", data.passiveAuth.dataGroupHashesValid)
+                    // certificateChainValid can be null (deferred to frontend)
+                    if (data.passiveAuth.certificateChainValid != null) {
+                        putBoolean("certificateChainValid", data.passiveAuth.certificateChainValid)
+                    } else {
+                        putNull("certificateChainValid")
+                    }
+                    putBoolean("signatureValid", data.passiveAuth.signatureValid)
+                    
+                    // DG11 hash verification (done in Kotlin, sent to frontend for transparency)
+                    if (data.passiveAuth.dg11HashValid != null) {
+                        putBoolean("dg11HashValid", data.passiveAuth.dg11HashValid)
+                    } else {
+                        putNull("dg11HashValid")
+                    }
+                    if (data.passiveAuth.dg11HashCalculated != null) {
+                        putString("dg11HashCalculated", data.passiveAuth.dg11HashCalculated)
+                    } else {
+                        putNull("dg11HashCalculated")
+                    }
+                    if (data.passiveAuth.dg11HashExpected != null) {
+                        putString("dg11HashExpected", data.passiveAuth.dg11HashExpected)
+                    } else {
+                        putNull("dg11HashExpected")
+                    }
+                    
+                    // DG12 hash verification (done in Kotlin, sent to frontend for transparency)
+                    if (data.passiveAuth.dg12HashValid != null) {
+                        putBoolean("dg12HashValid", data.passiveAuth.dg12HashValid)
+                    } else {
+                        putNull("dg12HashValid")
+                    }
+                    if (data.passiveAuth.dg12HashCalculated != null) {
+                        putString("dg12HashCalculated", data.passiveAuth.dg12HashCalculated)
+                    } else {
+                        putNull("dg12HashCalculated")
+                    }
+                    if (data.passiveAuth.dg12HashExpected != null) {
+                        putString("dg12HashExpected", data.passiveAuth.dg12HashExpected)
+                    } else {
+                        putNull("dg12HashExpected")
+                    }
+                    
+                    if (data.passiveAuth.errors.isNotEmpty()) {
+                        putArray("errors", Arguments.createArray().apply {
+                            data.passiveAuth.errors.forEach { error ->
+                                pushString(error)
+                            }
+                        })
+                    } else {
+                        putArray("errors", Arguments.createArray())
+                    }
+                })
+            } else {
+                putNull("passiveAuth")
             }
         }
     }
