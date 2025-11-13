@@ -139,10 +139,24 @@ class PassportOrchestrator {
             
             logger.d("✓ DG1 read successfully")
             
-            // Step 4: Read SOD
-            onProgress?.invoke(ReadPhase.READING_SOD, "Reading SOD (Security Object)...")
+            // Step 4: Read DG2 (Photo) - optional, don't fail if not available
+            onProgress?.invoke(ReadPhase.READING_DG2, "Reading DG2 (Photo)...")
             
             val reader = DataGroupReader(service)
+            val photoData = when (val photoResult = reader.readDG2()) {
+                is PassportResult.Success -> {
+                    logger.d("✓ DG2 (Photo) read successfully")
+                    photoResult.data
+                }
+                is PassportResult.Error -> {
+                    logger.w("Could not read DG2 (Photo): ${photoResult.error.message}")
+                    null // Photo is optional, continue without it
+                }
+            }
+            
+            // Step 5: Read SOD
+            onProgress?.invoke(ReadPhase.READING_SOD, "Reading SOD (Security Object)...")
+            
             val sodData = when (val sodResult = reader.readSOD()) {
                 is PassportResult.Success -> sodResult.data
                 is PassportResult.Error -> return PassportResult.Error(sodResult.error)
@@ -150,7 +164,7 @@ class PassportOrchestrator {
             
             logger.d("✓ SOD read successfully")
             
-            // Step 5: Complete
+            // Step 6: Complete
             onProgress?.invoke(ReadPhase.COMPLETE, "Passport data read successfully")
             
             logger.d("========================================")
@@ -160,7 +174,8 @@ class PassportOrchestrator {
             PassportResult.Success(
                 PassportData(
                     mrz = mrzData,
-                    sod = sodData
+                    sod = sodData,
+                    photo = photoData
                 )
             )
             

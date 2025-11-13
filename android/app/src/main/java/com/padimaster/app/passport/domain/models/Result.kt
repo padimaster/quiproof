@@ -91,6 +91,7 @@ enum class ReadPhase {
     CONNECTION,
     AUTHENTICATION,
     READING_DG1,
+    READING_DG2,
     READING_SOD,
     COMPLETE
 }

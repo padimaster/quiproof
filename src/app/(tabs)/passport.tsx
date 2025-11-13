@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Image,
   NativeEventEmitter,
   NativeModules,
   Platform,
@@ -735,6 +736,24 @@ const PassportReaderScreen = () => {
             <Text style={styles.dataValue}>{passportData.nationality}</Text>
           </View>
           
+          {/* Photo Display */}
+          {passportData.photo && (
+            <>
+              <View style={styles.separator} />
+              <Text style={styles.dataSubtitle}>📸 Passport Photo:</Text>
+              <View style={styles.photoContainer}>
+                <Image
+                  source={{ uri: `data:${passportData.photo.mimeType};base64,${passportData.photo.base64}` }}
+                  style={styles.passportPhoto}
+                  resizeMode="contain"
+                />
+                <Text style={styles.photoInfo}>
+                  {passportData.photo.width} × {passportData.photo.height} px
+                </Text>
+              </View>
+            </>
+          )}
+          
           <View style={styles.separator} />
           
           <Text style={styles.dataSubtitle}>MRZ:</Text>
@@ -1153,6 +1172,26 @@ const styles = StyleSheet.create({
     color: "#666",
     marginTop: 8,
     fontFamily: Platform.OS === "ios" ? "Courier" : "monospace",
+  },
+  photoContainer: {
+    alignItems: "center",
+    padding: 16,
+    backgroundColor: "#F9F9F9",
+    borderRadius: 8,
+    marginTop: 8,
+  },
+  passportPhoto: {
+    width: 200,
+    height: 250,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#DDD",
+    backgroundColor: "#FFF",
+  },
+  photoInfo: {
+    fontSize: 12,
+    color: "#666",
+    marginTop: 8,
   },
 });
 

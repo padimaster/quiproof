@@ -1,11 +1,19 @@
 package com.padimaster.app.passport.features.reading
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Log
 import com.padimaster.app.passport.domain.models.*
 import org.jmrtd.PassportService
 import org.jmrtd.lds.SODFile
 import org.jmrtd.lds.icao.DG1File
+import org.jmrtd.lds.icao.DG2File
 import org.jmrtd.lds.icao.MRZInfo
+import org.jmrtd.lds.iso19794.FaceImageInfo
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 
 /**
  * Reads data groups from passport using authenticated PassportService
@@ -44,6 +52,81 @@ class DataGroupReader(
                 PassportError.ReadError(
                     message = "Failed to read DG1 (MRZ data): $errorMsg",
                     phase = "DG1",
+                    cause = e
+                )
+            )
+        }
+    }
+    
+    /**
+     * Read DG2 (Facial biometric data)
+     */
+    fun readDG2(): PassportResult<PhotoData> {
+        return try {
+            logger.d("Reading DG2 (Photo data)...")
+            
+            val dg2In = service.getInputStream(PassportService.EF_DG2)
+            val dg2File = DG2File(dg2In)
+            
+            logger.d("✓ DG2 read successfully")
+            
+            // Extract all face image info
+            val allFaceImageInfo = mutableListOf<FaceImageInfo>()
+            dg2File.faceInfos.forEach { faceInfo ->
+                allFaceImageInfo.addAll(faceInfo.faceImageInfos)
+            }
+            
+            if (allFaceImageInfo.isEmpty()) {
+                throw Exception("No face images found in DG2")
+            }
+            
+            // Use the first face image
+            val faceImageInfo = allFaceImageInfo.first()
+            val imageLength = faceImageInfo.imageLength
+            val mimeType = faceImageInfo.mimeType ?: "image/jpeg"
+            
+            logger.d("Image MIME type: $mimeType")
+            logger.d("Image length: $imageLength bytes")
+            
+            // Read image data
+            val dataInputStream = DataInputStream(faceImageInfo.imageInputStream)
+            val imageBuffer = ByteArray(imageLength)
+            dataInputStream.readFully(imageBuffer, 0, imageLength)
+            
+            // Decode image to get dimensions
+            val bitmap = BitmapFactory.decodeByteArray(imageBuffer, 0, imageLength)
+            if (bitmap == null) {
+                throw Exception("Failed to decode passport photo")
+            }
+            
+            val width = bitmap.width
+            val height = bitmap.height
+            
+            logger.d("✓ Photo decoded: ${width}x${height}")
+            
+            // Convert to base64
+            val base64Image = Base64.encodeToString(imageBuffer, Base64.NO_WRAP)
+            
+            // Clean up bitmap
+            bitmap.recycle()
+            
+            PassportResult.Success(
+                PhotoData(
+                    base64 = base64Image,
+                    mimeType = mimeType,
+                    width = width,
+                    height = height
+                )
+            )
+            
+        } catch (e: Exception) {
+            val errorMsg = e.message ?: "Unknown error"
+            logger.e("Failed to read DG2: $errorMsg", e)
+            
+            PassportResult.Error(
+                PassportError.ReadError(
+                    message = "Failed to read DG2 (Photo): $errorMsg",
+                    phase = "DG2",
                     cause = e
                 )
             )

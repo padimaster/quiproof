@@ -6,7 +6,8 @@ package com.padimaster.app.passport.domain.models
 
 data class PassportData(
     val mrz: MrzData,
-    val sod: SecurityObjectData
+    val sod: SecurityObjectData,
+    val photo: PhotoData? = null
 )
 
 data class MrzData(
@@ -26,6 +27,13 @@ data class SecurityObjectData(
     val signatureAlgorithm: String,
     val digestAlgorithm: String,
     val certificate: String // Base64 encoded
+)
+
+data class PhotoData(
+    val base64: String,
+    val mimeType: String,
+    val width: Int,
+    val height: Int
 )
 
 data class BacCredentials(

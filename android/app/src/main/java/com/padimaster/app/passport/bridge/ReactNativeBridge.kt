@@ -54,6 +54,18 @@ class ReactNativeBridge(
             putString("signatureAlgorithm", data.sod.signatureAlgorithm)
             putString("digestAlgorithm", data.sod.digestAlgorithm)
             putString("certificate", data.sod.certificate)
+            
+            // Photo data (if available)
+            if (data.photo != null) {
+                putMap("photo", Arguments.createMap().apply {
+                    putString("base64", data.photo.base64)
+                    putString("mimeType", data.photo.mimeType)
+                    putInt("width", data.photo.width)
+                    putInt("height", data.photo.height)
+                })
+            } else {
+                putNull("photo")
+            }
         }
     }
     
