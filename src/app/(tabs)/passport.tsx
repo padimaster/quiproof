@@ -9,7 +9,7 @@ import {
   StyleSheet,
   Text,
   TouchableOpacity,
-  View,
+  View
 } from "react-native";
 
 const { PassportReader } = NativeModules;
@@ -43,12 +43,68 @@ interface NFCEvent {
   sw2?: number;
 }
 
+// MRZ data from nfc.tsx
+const MRZ_LINES = [
+  "I<ECU0387141860<<<<<1005025570",
+  "0107046M3210053ECU<SI<<<<<<<<9",
+  "PADILLA<LAGUNA<<ALEX<ROLANDO<<"
+];
+
+// Extract data from MRZ
+// Line 1: Document number is at position 5-14 (038714186)
+// Line 2: DOB at position 0-5 (010704), DOE at position 8-13 (321005)
+const extractMRZData = () => {
+  const line1 = MRZ_LINES[0];
+  const line2 = MRZ_LINES[1];
+  
+  // Document number: characters 5-13 from line 1 (9 characters, excluding check digit at position 14)
+  const docNumber = line1.substring(5, 14).trim();
+  
+  // Date of birth: YYMMDD from line 2, convert to YYYY-MM-DD
+  const dobYY = line2.substring(0, 2);
+  const dobMM = line2.substring(2, 4);
+  const dobDD = line2.substring(4, 6);
+  const dobYear = parseInt(dobYY) < 50 ? `20${dobYY}` : `19${dobYY}`;
+  const dateOfBirth = `${dobYear}-${dobMM}-${dobDD}`;
+  
+  // Date of expiry: YYMMDD from line 2, convert to YYYY-MM-DD
+  const doeYY = line2.substring(8, 10);
+  const doeMM = line2.substring(10, 12);
+  const doeDD = line2.substring(12, 14);
+  const doeYear = parseInt(doeYY) < 50 ? `20${doeYY}` : `19${doeYY}`;
+  const dateOfExpiry = `${doeYear}-${doeMM}-${doeDD}`;
+  
+  return {
+    documentNumber: docNumber,
+    dateOfBirth,
+    dateOfExpiry
+  };
+};
+
+const MRZ_DATA = extractMRZData();
+const DEFAULT_PASSPORT_NUMBER = MRZ_DATA.documentNumber;
+const DEFAULT_DATE_OF_BIRTH = MRZ_DATA.dateOfBirth;
+const DEFAULT_DATE_OF_EXPIRY = MRZ_DATA.dateOfExpiry;
+
+// Log extracted MRZ data for debugging
+console.log("========================================");
+console.log("MRZ Data Extracted:");
+console.log("Document Number:", DEFAULT_PASSPORT_NUMBER);
+console.log("Date of Birth:", DEFAULT_DATE_OF_BIRTH);
+console.log("Date of Expiry:", DEFAULT_DATE_OF_EXPIRY);
+console.log("========================================");
+
 const PassportReaderScreen = () => {
   const [isNFCSupported, setIsNFCSupported] = useState<boolean>(false);
   const [isNFCEnabled, setIsNFCEnabled] = useState<boolean>(false);
   const [isReading, setIsReading] = useState<boolean>(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [rawData, setRawData] = useState<NFCEvent | null>(null);
+  
+  // Full reading state
+  const [isReadingFull, setIsReadingFull] = useState<boolean>(false);
+  const [passportData, setPassportData] = useState<any>(null);
+  const [readProgress, setReadProgress] = useState<string>("");
 
   // Add log helper
   const addLog = useCallback((message: string) => {
@@ -173,6 +229,18 @@ const PassportReaderScreen = () => {
       })
     );
 
+    // Read Progress
+    console.log("Adding listener: onReadProgress");
+    subscriptions.push(
+      eventEmitter.addListener("onReadProgress", (event: NFCEvent) => {
+        console.log("📊 onReadProgress event received:", event);
+        if (event.message) {
+          setReadProgress(event.message);
+          addLog(`📊 ${event.message}`);
+        }
+      })
+    );
+
     // Error
     console.log("Adding listener: onError");
     subscriptions.push(
@@ -181,6 +249,7 @@ const PassportReaderScreen = () => {
         addLog(`✗ Error: ${event.message}`);
         addLog(`Type: ${event.type}`);
         setIsReading(false);
+        setIsReadingFull(false);
 
         Alert.alert(
           "Error",
@@ -275,14 +344,66 @@ const PassportReaderScreen = () => {
   const clearLogs = () => {
     setLogs([]);
     setRawData(null);
+    setPassportData(null);
+    setReadProgress("");
+  };
+
+  const readFullPassport = async () => {
+    try {
+      setIsReadingFull(true);
+      setReadProgress("Starting full passport read...");
+      addLog("========================================");
+      addLog("Starting Full Passport Read...");
+      addLog(`Passport Number: ${DEFAULT_PASSPORT_NUMBER}`);
+      addLog(`Date of Birth: ${DEFAULT_DATE_OF_BIRTH}`);
+      addLog(`Date of Expiry: ${DEFAULT_DATE_OF_EXPIRY}`);
+      addLog("========================================");
+
+      const result = await PassportReader.readFullPassport(
+        DEFAULT_PASSPORT_NUMBER,
+        DEFAULT_DATE_OF_BIRTH,
+        DEFAULT_DATE_OF_EXPIRY
+      );
+
+      console.log("Full passport data received:", result);
+      setPassportData(result);
+      setIsReadingFull(false);
+      setReadProgress("");
+
+      addLog("✓ Full passport read completed!");
+      addLog(`MRZ: ${result.mrz}`);
+      addLog(`Name: ${result.primaryIdentifier} ${result.secondaryIdentifier}`);
+
+      Alert.alert(
+        "Success!",
+        "Passport data read successfully!\n\n" +
+          `Document Number: ${result.documentNumber}\n` +
+          `Name: ${result.primaryIdentifier} ${result.secondaryIdentifier}\n` +
+          `Nationality: ${result.nationality}`,
+        [{ text: "OK" }]
+      );
+    } catch (error: any) {
+      console.error("Error reading full passport:", error);
+      setIsReadingFull(false);
+      setReadProgress("");
+      addLog(`✗ Error: ${error.message}`);
+
+      Alert.alert("Error", error.message || "Failed to read passport data", [
+        { text: "OK" },
+      ]);
+    }
   };
 
   return (
-    <View style={styles.container}>
+    <ScrollView 
+      style={styles.container}
+      contentContainerStyle={styles.scrollContent}
+      showsVerticalScrollIndicator={true}
+    >
       {/* Header */}
       <View style={styles.header}>
         <Text style={styles.title}>NFC Passport Reader</Text>
-        <Text style={styles.subtitle}>Phase 1: Raw Data Reading</Text>
+        <Text style={styles.subtitle}>Phase 1: Raw Data | Phase 2: Full Read</Text>
       </View>
 
       {/* Status Cards */}
@@ -403,6 +524,102 @@ const PassportReaderScreen = () => {
         </View>
       )}
 
+      {/* Full Read Button */}
+      {rawData && !passportData && (
+        <View style={styles.fullReadContainer}>
+          {readProgress && (
+            <View style={styles.progressContainer}>
+              <ActivityIndicator size="small" color="#007AFF" />
+              <Text style={styles.progressText}>{readProgress}</Text>
+            </View>
+          )}
+          
+          <TouchableOpacity
+            style={[
+              styles.button,
+              styles.fullReadButton,
+              (isReadingFull || !rawData) && styles.buttonDisabled,
+            ]}
+            onPress={readFullPassport}
+            disabled={isReadingFull || !rawData}
+          >
+            <Text style={styles.buttonText}>
+              {isReadingFull ? "Reading..." : "📖 Read Full Passport Data"}
+            </Text>
+          </TouchableOpacity>
+          
+          <Text style={styles.fullReadHint}>
+            Using: {DEFAULT_PASSPORT_NUMBER} | {DEFAULT_DATE_OF_BIRTH} | {DEFAULT_DATE_OF_EXPIRY}
+          </Text>
+        </View>
+      )}
+
+      {/* Passport Data Display */}
+      {passportData && (
+        <View style={styles.dataContainer}>
+          <Text style={styles.dataTitle}>Passport Data:</Text>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Document Code:</Text>
+            <Text style={styles.dataValue}>{passportData.documentCode}</Text>
+          </View>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Issuing State:</Text>
+            <Text style={styles.dataValue}>{passportData.issuingState}</Text>
+          </View>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Document Number:</Text>
+            <Text style={styles.dataValue}>{passportData.documentNumber}</Text>
+          </View>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Name:</Text>
+            <Text style={styles.dataValue}>
+              {passportData.primaryIdentifier} {passportData.secondaryIdentifier}
+            </Text>
+          </View>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Date of Birth:</Text>
+            <Text style={styles.dataValue}>{passportData.dateOfBirth}</Text>
+          </View>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Gender:</Text>
+            <Text style={styles.dataValue}>{passportData.gender}</Text>
+          </View>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Date of Expiry:</Text>
+            <Text style={styles.dataValue}>{passportData.dateOfExpiry}</Text>
+          </View>
+          
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Nationality:</Text>
+            <Text style={styles.dataValue}>{passportData.nationality}</Text>
+          </View>
+          
+          <View style={styles.separator} />
+          
+          <Text style={styles.dataSubtitle}>MRZ:</Text>
+          <Text style={styles.mrzText}>{passportData.mrz}</Text>
+          
+          <View style={styles.separator} />
+          
+          <Text style={styles.dataSubtitle}>Security Info:</Text>
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Digest Algorithm:</Text>
+            <Text style={styles.dataValue}>{passportData.digestAlgorithm}</Text>
+          </View>
+          <View style={styles.dataRow}>
+            <Text style={styles.dataLabel}>Signature Algorithm:</Text>
+            <Text style={styles.dataValue}>{passportData.signatureAlgorithm}</Text>
+          </View>
+        </View>
+      )}
+
       {/* Action Buttons */}
       <View style={styles.buttonContainer}>
         {!isReading ? (
@@ -443,7 +660,10 @@ const PassportReaderScreen = () => {
       {/* Logs Display */}
       <View style={styles.logsContainer}>
         <Text style={styles.logsTitle}>Logs:</Text>
-        <ScrollView style={styles.logsScroll}>
+        <ScrollView 
+          style={styles.logsScroll}
+          nestedScrollEnabled={true}
+        >
           {logs.length === 0 ? (
             <Text style={styles.logsEmpty}>
               No logs yet. Start a scan to see logs.
@@ -457,7 +677,7 @@ const PassportReaderScreen = () => {
           )}
         </ScrollView>
       </View>
-    </View>
+    </ScrollView>
   );
 };
 
@@ -465,7 +685,10 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: "#F5F5F5",
+  },
+  scrollContent: {
     padding: 16,
+    paddingBottom: 32,
   },
   header: {
     marginBottom: 20,
@@ -638,7 +861,8 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   logsContainer: {
-    flex: 1,
+    minHeight: 200,
+    maxHeight: 400,
     backgroundColor: "#FFF",
     borderRadius: 8,
     padding: 16,
@@ -647,6 +871,7 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.1,
     shadowRadius: 4,
     elevation: 3,
+    marginBottom: 16,
   },
   logsTitle: {
     fontSize: 16,
@@ -655,7 +880,7 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   logsScroll: {
-    flex: 1,
+    maxHeight: 300,
   },
   logsEmpty: {
     fontSize: 14,
@@ -670,6 +895,81 @@ const styles = StyleSheet.create({
     fontFamily: Platform.OS === "ios" ? "Courier" : "monospace",
     marginBottom: 4,
     lineHeight: 18,
+  },
+  mrzContainer: {
+    backgroundColor: "#FFF",
+    padding: 16,
+    borderRadius: 8,
+    marginBottom: 16,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  mrzTitle: {
+    fontSize: 16,
+    fontWeight: "bold",
+    color: "#333",
+    marginBottom: 12,
+  },
+  inputLabel: {
+    fontSize: 14,
+    color: "#666",
+    marginTop: 8,
+    marginBottom: 4,
+    fontWeight: "600",
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: "#DDD",
+    borderRadius: 6,
+    padding: 12,
+    fontSize: 14,
+    color: "#333",
+    backgroundColor: "#FFF",
+    marginBottom: 8,
+  },
+  progressContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 8,
+    marginBottom: 8,
+  },
+  progressText: {
+    marginLeft: 8,
+    fontSize: 14,
+    color: "#666",
+  },
+  fullReadButton: {
+    backgroundColor: "#4CAF50",
+    marginTop: 8,
+  },
+  mrzText: {
+    fontSize: 12,
+    fontFamily: Platform.OS === "ios" ? "Courier" : "monospace",
+    color: "#333",
+    backgroundColor: "#F5F5F5",
+    padding: 8,
+    borderRadius: 4,
+  },
+  fullReadContainer: {
+    backgroundColor: "#FFF",
+    padding: 16,
+    borderRadius: 8,
+    marginBottom: 16,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  fullReadHint: {
+    fontSize: 11,
+    color: "#666",
+    textAlign: "center",
+    marginTop: 8,
+    fontStyle: "italic",
   },
 });
 
