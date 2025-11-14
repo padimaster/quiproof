@@ -18,29 +18,20 @@ export default function TabLayout() {
       }}
     >
       <Tabs.Screen
-        name="index"
+        name="scan"
         options={{
-          title: "Home",
-          tabBarIcon: ({ color }) => (
-            <IconSymbol size={28} name="house.fill" color={color} />
-          ),
-        }}
-      />
-      <Tabs.Screen
-        name="explore"
-        options={{
-          title: "Explore",
-          tabBarIcon: ({ color }) => (
-            <IconSymbol size={28} name="paperplane.fill" color={color} />
-          ),
-        }}
-      />
-      <Tabs.Screen
-        name="nfc"
-        options={{
-          title: "NFC",
+          title: "Scan",
           tabBarIcon: ({ color }) => (
             <IconSymbol size={28} name="qrcode.viewfinder" color={color} />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="proof"
+        options={{
+          title: "Proof",
+          tabBarIcon: ({ color }) => (
+            <IconSymbol size={28} name="checkmark.shield.fill" color={color} />
           ),
         }}
       />
