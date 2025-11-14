@@ -176,6 +176,18 @@ class ReactNativeBridge(
                 putNull("dg14")
             }
             
+            // Raw DG1 and SOD data in base64 (for ZK proof generation)
+            if (data.dg1Base64 != null) {
+                putString("dg1Base64", data.dg1Base64)
+            } else {
+                putNull("dg1Base64")
+            }
+            if (data.sodBase64 != null) {
+                putString("sodBase64", data.sodBase64)
+            } else {
+                putNull("sodBase64")
+            }
+            
             // Passive authentication results (if available)
             if (data.passiveAuth != null) {
                 putMap("passiveAuth", Arguments.createMap().apply {

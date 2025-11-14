@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -120,6 +120,13 @@ const PassportReaderScreen = () => {
   
   // Document type and MRZ data state
   const [documentType, setDocumentType] = useState<'id_card' | 'passport'>('passport');
+  const documentTypeRef = useRef<'id_card' | 'passport'>(documentType);
+  
+  // Keep ref in sync with state
+  useEffect(() => {
+    documentTypeRef.current = documentType;
+  }, [documentType]);
+  
   const [mrzData, setMrzData] = useState<{
     documentNumber: string;
     dateOfBirth: string;
@@ -234,7 +241,7 @@ const PassportReaderScreen = () => {
           
           Alert.alert(
             "Success!",
-            "Successfully read raw data from passport chip.\n\n" +
+            `Successfully read raw data from ${documentTypeRef.current === 'id_card' ? 'ID card' : 'passport'} chip.\n\n` +
               `Status: ${event.statusWord}\n` +
               `Bytes: ${bytesPreview}${event.bytes && event.bytes.length > 16 ? '...' : ''}`,
             [{ text: "OK" }]
@@ -280,7 +287,7 @@ const PassportReaderScreen = () => {
 
         Alert.alert(
           "Error",
-          event.message || "An error occurred while reading the passport.",
+          event.message || `An error occurred while reading the ${documentTypeRef.current === 'id_card' ? 'ID card' : 'passport'}.`,
           [{ text: "OK" }]
         );
       })
@@ -392,14 +399,14 @@ const PassportReaderScreen = () => {
       setIsReading(true);
 
       addLog("✓ NFC Reader started");
-      addLog("📱 Please hold your passport against the back of your phone");
+      addLog(`📱 Please hold your ${documentType === 'id_card' ? 'ID card' : 'passport'} against the back of your phone`);
       
       console.log("Now waiting for NFC tag detection...");
       console.log("Listeners should be active and ready to receive events");
 
       Alert.alert(
         "Ready to Scan",
-        "Hold your passport against the back of your phone.\n\n" +
+        `Hold your ${documentType === 'id_card' ? 'ID card' : 'passport'} against the back of your phone.\n\n` +
           "Keep it steady until the scan completes.",
         [{ text: "OK" }]
       );
@@ -430,6 +437,67 @@ const PassportReaderScreen = () => {
     setReadProgress("");
   };
 
+  const generateZKProof = () => {
+    if (!passportData) {
+      Alert.alert("Error", "No passport data available. Please read the passport first.");
+      return;
+    }
+
+    // Check if we have the required data
+    if (!passportData.dg1Base64 || !passportData.sodBase64) {
+      Alert.alert(
+        "Error",
+        "Missing required data for ZK proof generation.\n\n" +
+          "DG1 Base64: " + (passportData.dg1Base64 ? "✓" : "✗") + "\n" +
+          "SOD Base64: " + (passportData.sodBase64 ? "✓" : "✗")
+      );
+      return;
+    }
+
+    // Get current date
+    const now = new Date();
+    const currentDate = [now.getFullYear(), now.getMonth() + 1, now.getDate()];
+
+    // Prepare the ZK proof request payload
+    const zkProofPayload = {
+      dg1_base64: passportData.dg1Base64,
+      sod_base64: passportData.sodBase64,
+      age_to_verify: 18,
+      current_date: currentDate,
+    };
+
+    // Convert to JSON string
+    const jsonString = JSON.stringify(zkProofPayload, null, 2);
+
+    // Log to frontend
+    addLog("========================================");
+    addLog("🔐 ZK PROOF GENERATION REQUEST");
+    addLog("========================================");
+    addLog("");
+    addLog("JSON Payload:");
+    addLog(jsonString);
+    addLog("");
+    addLog("========================================");
+
+    // Log to console (backend)
+    console.log("========================================");
+    console.log("🔐 ZK PROOF GENERATION REQUEST");
+    console.log("========================================");
+    console.log("");
+    console.log("JSON Payload:");
+    console.log(jsonString);
+    console.log("");
+    console.log("========================================");
+
+    // Show alert with the JSON
+    Alert.alert(
+      "ZK Proof Request Generated",
+      "The JSON payload has been generated and logged.\n\n" +
+        "Check the logs section below for the full JSON.",
+      [{ text: "OK" }]
+    );
+  };
+
   const readFullPassport = async () => {
     if (!mrzData) {
       Alert.alert("Error", "MRZ data not loaded. Please wait for initialization.");
@@ -458,7 +526,7 @@ const PassportReaderScreen = () => {
       setReadProgress("");
 
       addLog("========================================");
-      addLog("📖 PHASE 2 COMPLETE: Full Passport Data");
+      addLog(`📖 PHASE 2 COMPLETE: Full ${documentType === 'id_card' ? 'ID Card' : 'Passport'} Data`);
       addLog("========================================");
       
       // MRZ Data
@@ -670,12 +738,12 @@ const PassportReaderScreen = () => {
       addLog("");
       
       addLog("========================================");
-      addLog("✅ PASSPORT READ SUCCESSFULLY");
+      addLog(`✅ ${documentType === 'id_card' ? 'ID CARD' : 'PASSPORT'} READ SUCCESSFULLY`);
       addLog("========================================");
 
       Alert.alert(
         "Success!",
-        "Passport data read successfully!\n\n" +
+        `${documentType === 'id_card' ? 'ID Card' : 'Passport'} data read successfully!\n\n` +
           `Document Number: ${result.documentNumber}\n` +
           `Name: ${result.primaryIdentifier} ${result.secondaryIdentifier}\n` +
           `Nationality: ${result.nationality}`,
@@ -687,7 +755,7 @@ const PassportReaderScreen = () => {
       setReadProgress("");
       addLog(`✗ Error: ${error.message}`);
 
-      Alert.alert("Error", error.message || "Failed to read passport data", [
+      Alert.alert("Error", error.message || `Failed to read ${documentType === 'id_card' ? 'ID card' : 'passport'} data`, [
         { text: "OK" },
       ]);
     }
@@ -889,7 +957,7 @@ const PassportReaderScreen = () => {
             disabled={isReadingFull || !rawData}
           >
             <Text style={styles.buttonText}>
-              {isReadingFull ? "Reading..." : "📖 Read Full Passport Data"}
+              {isReadingFull ? "Reading..." : `📖 Read Full ${documentType === 'id_card' ? 'ID Card' : 'Passport'} Data`}
             </Text>
           </TouchableOpacity>
           
@@ -909,7 +977,7 @@ const PassportReaderScreen = () => {
       {/* Passport Data Display */}
       {passportData && (
         <View style={styles.dataContainer}>
-          <Text style={styles.dataTitle}>Passport Data:</Text>
+          <Text style={styles.dataTitle}>{documentType === 'id_card' ? 'ID Card' : 'Passport'} Data:</Text>
           
           <View style={styles.dataRow}>
             <Text style={styles.dataLabel}>Document Code:</Text>
@@ -957,7 +1025,7 @@ const PassportReaderScreen = () => {
           {passportData.photo && (
             <>
               <View style={styles.separator} />
-              <Text style={styles.dataSubtitle}>📸 Passport Photo:</Text>
+              <Text style={styles.dataSubtitle}>📸 {documentType === 'id_card' ? 'ID Card' : 'Passport'} Photo:</Text>
               <View style={styles.photoContainer}>
                 <Image
                   source={{ uri: `data:${passportData.photo.mimeType};base64,${passportData.photo.base64}` }}
@@ -1036,6 +1104,25 @@ const PassportReaderScreen = () => {
               </View>
             </>
           )}
+
+          {/* ZK Proof Generation Button */}
+          <View style={styles.separator} />
+          <TouchableOpacity
+            style={[
+              styles.button,
+              styles.zkProofButton,
+              (!passportData.dg1Base64 || !passportData.sodBase64) && styles.buttonDisabled
+            ]}
+            onPress={generateZKProof}
+            disabled={!passportData.dg1Base64 || !passportData.sodBase64}
+          >
+            <Text style={styles.buttonText}>🔐 Generar Prueba ZK</Text>
+          </TouchableOpacity>
+          {(!passportData.dg1Base64 || !passportData.sodBase64) && (
+            <Text style={styles.zkProofHint}>
+              Datos DG1 o SOD no disponibles. Por favor, lee el documento nuevamente.
+            </Text>
+          )}
         </View>
       )}
 
@@ -1057,7 +1144,7 @@ const PassportReaderScreen = () => {
           <View style={styles.scanningContainer}>
             <ActivityIndicator size="large" color="#007AFF" />
             <Text style={styles.scanningText}>
-              Hold passport against phone...
+              Hold {documentType === 'id_card' ? 'ID card' : 'passport'} against phone...
             </Text>
             <TouchableOpacity
               style={[styles.button, styles.cancelButton]}
@@ -1523,6 +1610,17 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: "#666",
     marginBottom: 2,
+  },
+  zkProofButton: {
+    backgroundColor: "#9C27B0",
+    marginTop: 8,
+  },
+  zkProofHint: {
+    fontSize: 11,
+    color: "#666",
+    textAlign: "center",
+    marginTop: 8,
+    fontStyle: "italic",
   },
 });
 

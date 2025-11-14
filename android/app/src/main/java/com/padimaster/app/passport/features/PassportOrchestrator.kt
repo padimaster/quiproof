@@ -285,6 +285,14 @@ class PassportOrchestrator(
             logger.d("FULL PASSPORT READ COMPLETE")
             logger.d("========================================")
             
+            // Encode raw DG1 and SOD data to base64
+            val dg1Base64 = dg1FileRaw?.encoded?.let {
+                android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+            }
+            val sodBase64 = sodFileRaw?.encoded?.let {
+                android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP)
+            }
+            
             PassportResult.Success(
                 PassportData(
                     mrz = mrzData,
@@ -293,7 +301,9 @@ class PassportOrchestrator(
                     dg11 = dg11Data,
                     dg12 = dg12Data,
                     dg14 = dg14Data,
-                    passiveAuth = passiveAuthResult
+                    passiveAuth = passiveAuthResult,
+                    dg1Base64 = dg1Base64,
+                    sodBase64 = sodBase64
                 )
             )
             

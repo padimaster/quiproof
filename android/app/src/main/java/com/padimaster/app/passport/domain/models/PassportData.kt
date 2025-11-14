@@ -11,7 +11,9 @@ data class PassportData(
     val dg11: DG11Data? = null, // Additional Personal Details
     val dg12: DG12Data? = null, // Additional Document Details
     val dg14: DG14Data? = null, // Security Options
-    val passiveAuth: PassiveAuthResult? = null
+    val passiveAuth: PassiveAuthResult? = null,
+    val dg1Base64: String? = null, // Raw DG1 data encoded in base64
+    val sodBase64: String? = null // Raw SOD data encoded in base64
 )
 
 data class MrzData(
